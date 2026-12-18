@@ -1,0 +1,18 @@
+{
+  "ask": [
+    { "why": "force push",             "tool": "^Bash$", "command": "\\bgit\\s+push\\b[^;&|]*(\\s(-f|--force|--force-with-lease|--mirror|--delete)\\b|\\s\\+\\S|\\s-[a-zA-Z]*f)" },
+    { "why": "git push",               "tool": "^Bash$", "command": "\\bgit\\s+push\\b" },
+    { "why": "git merge","tool": "^Bash$", "command": "\\bgit\\s+merge\\b" },
+    { "why": "branch delete",          "tool": "^Bash$", "command": "\\bgit\\s+branch\\s+(-D|-d|--delete)\\b" },
+    { "why": "history rewrite / discard", "tool": "^Bash$", "command": "\\bgit\\s+(reset\\s+--hard|clean\\s+-[a-z]*f)" },
+    { "why": "PR create",              "tool": "^Bash$", "command": "\\b(gh\\s+pr\\s+create|az\\s+repos\\s+pr\\s+create)\\b" },
+    { "why": "PR merge",               "tool": "^Bash$", "command": "\\b(gh\\s+pr\\s+merge|az\\s+repos\\s+pr\\s+update)\\b" },
+    { "why": "deploy / infra apply",   "tool": "^Bash$", "command": "\\b(terraform\\s+(apply|destroy)|kubectl\\s+(apply|delete)|helm\\s+(install|upgrade|uninstall)|cdk\\s+deploy|sam\\s+deploy|vercel\\s+(deploy|--prod))\\b" },
+    { "why": "package publish",        "tool": "^Bash$", "command": "\\b(npm|pnpm|yarn)\\s+publish\\b|\\bdotnet\\s+nuget\\s+push\\b|\\btwine\\s+upload\\b" },
+    { "why": "recursive delete outside the repo", "tool": "^Bash$", "command": "\\brm\\s+-[a-zA-Z]*[rR][a-zA-Z]*\\s+(\"|')?(/|~|\\.\\.|\\$HOME)" },
+    { "why": "write outside the repo", "tool": "^(Write|Edit|MultiEdit|NotebookEdit)$", "outsideCwd": true },
+    { "why": "external write via MCP", "tool": "^mcp__.*(create|update|delete|send|write|add|transition|edit|post|upload|comment|reply|move|batch|remove|approve|reject|run)" }
+  ],
+  "grants": { "PLAN": ["git push", "PR create"] },
+  "outsideCwdOk": ["~/.claude/", "/tmp/", "/private/tmp/", "/private/var/folders/"]
+}

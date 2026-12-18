@@ -1,0 +1,696 @@
+// Hub: single source of truth. Receives events from runners, stores them in SQLite,
+// serves the UI and pushes changes over SSE.
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { DatabaseSync } = require('node:sqlite');
+const { WebSocketServer } = require('ws');
+const sdlc = require('./sdlc');
+const policy = require('./policy');
+const { cron } = require('./schedule');
+
+const PORT = Number(process.env.HARNESS_HUB_PORT || 7800);
+const HOST = process.env.HARNESS_HUB_HOST || '127.0.0.1'; // set to the Tailscale IP on the PC
+const TOKEN = process.env.HARNESS_TOKEN || '';
+const STARTED = Date.now(); // lets `deploy.js` see the restart
+const DB_PATH = process.env.HARNESS_DB || path.join(__dirname, 'harness.db');
+const OFFLINE_MS = 45_000; // runner heartbeats every 15s
+
+if (!TOKEN) console.warn('[hub] HARNESS_TOKEN is not set: runner posts are unauthenticated');
+
+const db = new DatabaseSync(DB_PATH);
+db.exec(`
+  CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY, machine TEXT, cwd TEXT, branch TEXT, status TEXT,
+    activity TEXT, tool TEXT, started INTEGER, updated INTEGER);
+  CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY, session_id TEXT, machine TEXT, name TEXT, ts INTEGER, data TEXT);
+  CREATE TABLE IF NOT EXISTS machines (name TEXT PRIMARY KEY, last_seen INTEGER);
+  CREATE TABLE IF NOT EXISTS queue (
+    id INTEGER PRIMARY KEY, session_id TEXT, machine TEXT, kind TEXT, tool TEXT, summary TEXT,
+    input TEXT, why TEXT, cwd TEXT, status TEXT DEFAULT 'pending', note TEXT, created INTEGER, decided INTEGER);
+  CREATE INDEX IF NOT EXISTS events_session ON events (session_id, name);
+  CREATE TABLE IF NOT EXISTS launches (
+    id TEXT PRIMARY KEY, repo TEXT, item TEXT, machine TEXT, mode TEXT, prompt TEXT, status TEXT,
+    cwd TEXT, branch TEXT, session_id TEXT, code INTEGER, error TEXT, created INTEGER, updated INTEGER);
+  CREATE TABLE IF NOT EXISTS schedules (
+    id INTEGER PRIMARY KEY, cron TEXT, repo TEXT, item TEXT, machine TEXT, mode TEXT, prompt TEXT,
+    last_run INTEGER, last_launch TEXT, last_error TEXT, created INTEGER);
+`);
+for (const sql of ['ALTER TABLE queue ADD COLUMN tg_msg INTEGER', 'ALTER TABLE queue ADD COLUMN launch_id TEXT',
+  'ALTER TABLE sessions ADD COLUMN launch_id TEXT', 'ALTER TABLE queue ADD COLUMN answers TEXT',
+  'ALTER TABLE launches ADD COLUMN lane TEXT', 'ALTER TABLE launches ADD COLUMN grants TEXT',
+  'ALTER TABLE queue ADD COLUMN reminded INTEGER', 'ALTER TABLE launches ADD COLUMN schedule_id INTEGER',
+  'ALTER TABLE sessions ADD COLUMN transcript TEXT']) try { db.exec(sql); } catch {} // columns added after M2
+const DONE_MS = Number(process.env.HARNESS_TG_DONE_MIN || 2) * 60_000; // ping when a turn this long finishes
+
+// Hook event name -> session status. Unknown events only log.
+const STATUS = {
+  SessionStart: 'idle', UserPromptSubmit: 'running', PreToolUse: 'running',
+  PostToolUse: 'running', PermissionRequest: 'needs_input', Notification: 'needs_input',
+  Stop: 'idle', SessionEnd: 'done',
+};
+
+const PROGRESS = new Set(['PostToolUse', 'UserPromptSubmit', 'Stop', 'SessionEnd', 'PermissionDenied']);
+const clip = (s, n = 160) => (s == null ? '' : String(s).replace(/\s+/g, ' ').slice(0, n));
+
+function activityOf(e) {
+  const i = e.tool_input || {};
+  switch (e.hook_event_name) {
+    case 'UserPromptSubmit': return 'prompt: ' + clip(e.prompt);
+    case 'PreToolUse':
+    case 'PermissionRequest': return `${e.tool_name}: ${clip(i.command || i.file_path || i.pattern || i.url || i.description || '')}`;
+    case 'Notification': return clip(e.message);
+    case 'Stop': return 'waiting for prompt';
+    case 'SessionEnd': return 'ended' + (e.reason ? ` (${e.reason})` : '');
+    case 'SessionStart': return 'started' + (e.source ? ` (${e.source})` : '');
+  }
+  return null;
+}
+
+const upsert = db.prepare(`
+  INSERT INTO sessions (id, machine, cwd, branch, status, activity, tool, started, updated)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  ON CONFLICT(id) DO UPDATE SET
+    machine = excluded.machine, cwd = excluded.cwd,
+    branch = COALESCE(excluded.branch, branch),
+    status = COALESCE(excluded.status, status),
+    activity = COALESCE(excluded.activity, activity),
+    tool = excluded.tool, updated = excluded.updated`);
+const logEvent = db.prepare('INSERT INTO events (session_id, machine, name, ts, data) VALUES (?, ?, ?, ?, ?)');
+const seen = db.prepare(`INSERT INTO machines (name, last_seen) VALUES (?, ?)
+  ON CONFLICT(name) DO UPDATE SET last_seen = MAX(last_seen, excluded.last_seen)`);
+
+function ingest({ machine, ts, branch, event: e }) {
+  if (!machine || !e || !e.session_id || !e.hook_event_name) throw new Error('bad event');
+  ts = Number(ts) || Date.now();
+  const name = e.hook_event_name;
+  // Tools a plugin calls on its own (some poll every few seconds) aren't the agent working:
+  // they'd flip an idle session back to running and flood the log.
+  if (String(e.tool_use_id || '').startsWith('toolu_plugin_')) return seen.run(machine, ts);
+  logEvent.run(e.session_id, machine, name, ts, JSON.stringify(e));
+  seen.run(machine, ts);
+  if (name === 'SubagentStop') return; // ponytail: subagents roll up into the parent session; own cards later
+  // Claude's own permission prompts are answered in the terminal until M4 (PTY input);
+  // the queue shows them and clears them once the session moves on.
+  if (name === 'PermissionRequest') enqueue({ machine, kind: 'prompt', why: 'permission prompt', event: e });
+  else if (PROGRESS.has(name)) {
+    for (const { id } of pendingPrompts.all(e.session_id)) decide(id, 'terminal', 'answered in terminal');
+  }
+  // A reply waits for my next prompt: tool events can come from plugins while Claude sits at its prompt.
+  if (name === 'UserPromptSubmit' || name === 'Stop' || name === 'SessionEnd')
+    for (const { id } of pendingReplies.all(e.session_id)) decide(id, 'terminal', name === 'Stop' ? 'superseded' : 'answered in terminal');
+  const prev = name === 'Stop' && getSession.get(e.session_id);
+  const launchId = e.harness_launch || prev?.launch_id;
+  // A launched agent that stops is waiting for me (often at an SDLC gate): queue a reply I can type from the phone.
+  const l = name === 'Stop' && launchId && getLaunch.get(launchId);
+  if (l && l.status === 'running') {
+    const text = String(e.last_assistant_message || '').trim();
+    const g = sdlc.gate(l.lane ? JSON.parse(l.lane) : null);
+    tg.queued(getItem.get(insertItem({ session_id: e.session_id, machine, kind: 'reply', tool: '',
+      summary: text.length > 3000 ? '…' + text.slice(-3000) : text || '(no message)',
+      input: {}, why: g && g !== 'done' ? `gate: ${g}` : 'waiting for you', cwd: e.cwd, launch_id: l.id })));
+  } else if (prev && prev.status !== 'idle') { // launched sessions get the reply item above instead
+    const turn = lastPrompt.get(e.session_id);
+    if (turn && ts - turn.ts >= DONE_MS) tg.finished({ ...prev, machine }, Math.round((ts - turn.ts) / 60_000));
+  }
+  const tool = name === 'PreToolUse' || name === 'PermissionRequest' ? e.tool_name : null;
+  // "Claude is waiting for your input" after a minute at the prompt is idle, not a dialog.
+  const idleNote = name === 'Notification' && e.notification_type === 'idle_prompt';
+  upsert.run(e.session_id, machine, e.cwd || '', branch || null, idleNote ? 'idle' : STATUS[name] || null,
+    idleNote ? 'waiting for prompt' : activityOf(e), tool, ts, ts);
+  if (e.transcript_path) // where the runner finds this session's transcript (for its timeline)
+    db.prepare('UPDATE sessions SET transcript = ? WHERE id = ? AND transcript IS NOT ?').run(e.transcript_path, e.session_id, e.transcript_path);
+  if (e.harness_launch && name === 'SessionStart') {
+    db.prepare('UPDATE sessions SET launch_id = ? WHERE id = ?').run(e.harness_launch, e.session_id);
+    db.prepare('UPDATE launches SET session_id = ? WHERE id = ?').run(e.session_id, e.harness_launch);
+  }
+}
+
+// Action queue. status: pending -> allow | deny | terminal (answer it in the terminal) | expired.
+const DECISIONS = new Set(['allow', 'deny', 'terminal', 'expired']);
+const waiters = new Map(); // queue id -> Set of callbacks waiting for a decision
+const getItem = db.prepare('SELECT * FROM queue WHERE id = ?');
+const addItem = db.prepare(`INSERT INTO queue (session_id, machine, kind, tool, summary, input, why, cwd, created, launch_id)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+const pendingPrompts = db.prepare(`SELECT id FROM queue WHERE session_id = ? AND kind = 'prompt' AND status = 'pending'`);
+const pendingReplies = db.prepare(`SELECT id FROM queue WHERE session_id = ? AND kind = 'reply' AND status = 'pending'`);
+const getSession = db.prepare('SELECT * FROM sessions WHERE id = ?');
+const lastPrompt = db.prepare(`SELECT ts FROM events WHERE session_id = ? AND name = 'UserPromptSubmit' ORDER BY id DESC LIMIT 1`);
+const decideItem = db.prepare(`UPDATE queue SET status = ?, note = ?, answers = ?, decided = ? WHERE id = ? AND status = 'pending'`);
+
+// Kinds: policy (risky call, hook waits), prompt (Claude's own dialog), question (AskUserQuestion, hook
+// waits for answers), reply (a launched agent stopped and waits for my message), grant (batch grant offer).
+function insertItem(f) {
+  const { lastInsertRowid } = addItem.run(f.session_id || '', f.machine, f.kind, f.tool || '', f.summary || '',
+    JSON.stringify(f.input || {}), f.why || null, f.cwd || '', Date.now(), f.launch_id || null);
+  return Number(lastInsertRowid);
+}
+
+function enqueue({ machine, kind, why, event: e }) {
+  if (!machine || !e || !e.session_id) throw new Error('bad queue item');
+  kind = kind === 'prompt' || kind === 'question' ? kind : 'policy';
+  const launchId = e.harness_launch || getSession.get(e.session_id)?.launch_id || null;
+  const summary = kind === 'question' ? (e.tool_input?.questions || []).map(q => clip(q.question, 300)).join(' / ')
+    : activityOf({ ...e, hook_event_name: 'PreToolUse' });
+  const id = insertItem({ session_id: e.session_id, machine, kind, tool: e.tool_name, summary, input: e.tool_input,
+    why, cwd: e.cwd, launch_id: launchId });
+  const stage = kind === 'policy' && grantFor(launchId, machine, why, e);
+  if (stage) decideItem.run('allow', `batch grant: ${stage} approved`, null, Date.now(), id); // shown in the queue history
+  else tg.queued(getItem.get(id));
+  return id;
+}
+
+// Answers for an AskUserQuestion item: { "<question text>": "<label or free text>" } for every question.
+function checkAnswers(item, answers) {
+  if (!answers || typeof answers !== 'object') throw new Error('answers required');
+  const out = {};
+  for (const q of JSON.parse(item.input || '{}').questions || []) {
+    const a = answers[q.question];
+    if (typeof a !== 'string' || !a.trim()) throw new Error(`no answer for "${clip(q.question, 60)}"`);
+    out[q.question] = a.trim().slice(0, 2000);
+  }
+  return out;
+}
+
+function decide(id, status, note, answers) {
+  if (!DECISIONS.has(status)) throw new Error('bad decision');
+  const before = getItem.get(id);
+  if (!before) return false;
+  const ans = before.kind === 'question' && status === 'allow' ? JSON.stringify(checkAnswers(before, answers)) : null;
+  const { changes } = decideItem.run(status, note ? clip(note, 500) : null, ans, Date.now(), id);
+  if (!changes) return false;
+  for (const cb of waiters.get(id) || []) cb();
+  const item = getItem.get(id);
+  const l = item.launch_id && getLaunch.get(item.launch_id);
+  // Claude's own prompt in a launched session: type the answer into its PTY.
+  // ponytail: if the dialog was already answered in the terminal, the keys land in the input box.
+  if (l && item.kind === 'prompt' && (status === 'allow' || status === 'deny'))
+    toRunner(l.machine, { t: 'answer', id: l.id, status, note: item.note });
+  // My reply to a stopped agent becomes its next prompt; an empty one means "continue".
+  if (l && item.kind === 'reply' && status === 'allow')
+    toRunner(l.machine, { t: 'type', id: l.id, text: item.note || 'continue' });
+  if (l && item.kind === 'grant' && status === 'allow') {
+    const { stage, rules } = JSON.parse(item.input);
+    const kept = JSON.parse(l.grants || '[]').filter(g => g.stage !== stage);
+    setLaunch(l.id, { grants: JSON.stringify([...kept, { stage, rules }]) });
+  }
+  tg.decided(item);
+  changed();
+  return true;
+}
+
+// --- Batch grants (M5). Approving a gate offers a grant item; once I accept it, the follow-up actions
+// listed under policy.json "grants" for that stage run without asking, in that launch's worktree only.
+const NEVER = new Set(['force push', 'PR merge', 'deploy / infra apply', 'history rewrite / discard',
+  'recursive delete outside the repo', 'write outside the repo']); // always ask, whatever policy.json grants
+// Every `git push` in the command targets only the item's branch (or the current one).
+function ownBranchPush(cmd, branch) {
+  return [...cmd.matchAll(/\bgit\s+push\b([^;&|]*)/g)].every(m => m[1].trim().split(/\s+/)
+    .filter(a => a && !a.startsWith('-')).slice(1)
+    .every(r => r === branch || r === 'HEAD' || r === `HEAD:${branch}` || r === `${branch}:${branch}`));
+}
+function grantFor(launchId, machine, why, e) {
+  const l = launchId && getLaunch.get(launchId);
+  if (!l || l.machine !== machine || !l.cwd || NEVER.has(why)) return null;
+  const cwd = e.cwd || '';
+  if (cwd !== l.cwd && !cwd.startsWith(l.cwd + '/') && !cwd.startsWith(l.cwd + '\\')) return null;
+  if (why === 'git push' && !ownBranchPush(e.tool_input?.command || '', l.branch)) return null;
+  return JSON.parse(l.grants || '[]').find(g => g.rules.includes(why))?.stage || null;
+}
+
+const STAGE = { TEST: 'TEST-PLAN' };
+function onLane(l, lane) {
+  const s = JSON.stringify(lane ?? null);
+  if (s.length > 100_000) return;
+  const prev = l.lane ? JSON.parse(l.lane) : null;
+  setLaunch(l.id, { lane: s });
+  if (lane && typeof lane.stages === 'object') {
+    let grants = {};
+    try { grants = policy.load().grants; } catch (err) { console.warn('[hub] policy.json:', err.message); }
+    for (const [k, st] of Object.entries(lane.stages)) {
+      if (st?.status !== 'approved' || prev?.stages?.[k]?.status === 'approved') continue;
+      const label = `${STAGE[k] || k}-${lane.n}`;
+      if (prev) tg.notify(`✅ ${label} approved · ${l.repo} ${l.item}`);
+      const rules = (Array.isArray(grants[k]) ? grants[k] : []).filter(r => !NEVER.has(r));
+      const offered = db.prepare(`SELECT 1 FROM queue WHERE launch_id = ? AND kind = 'grant' AND why = ? AND status = 'pending'`).get(l.id, `${label} approved`);
+      if (rules.length && !offered && !JSON.parse(l.grants || '[]').some(g => g.stage === k))
+        tg.queued(getItem.get(insertItem({ session_id: l.session_id, machine: l.machine, kind: 'grant',
+          summary: `Allow on ${l.branch} without asking: ${rules.join(', ')}`, input: { stage: k, rules },
+          why: `${label} approved`, cwd: l.cwd, launch_id: l.id })));
+    }
+    const g = sdlc.gate(lane); // a reply queued before this report names the gate it is really at
+    if (g && g !== 'done') db.prepare(`UPDATE queue SET why = ? WHERE launch_id = ? AND kind = 'reply' AND status = 'pending'`).run(`gate: ${g}`, l.id);
+    for (const m of Array.isArray(lane.milestones) ? lane.milestones : [])
+      if (m.pr && !prev?.milestones?.some(x => x.id === m.id && x.pr)) tg.notify(`🔗 ${m.id} PR: ${m.pr}\n${l.repo} ${l.item}`);
+  }
+  changed();
+}
+
+function wait(id, ms) {
+  return new Promise(resolve => {
+    const done = () => { clearTimeout(t); set.delete(done); if (!set.size) waiters.delete(id); resolve(getItem.get(id)); };
+    const set = waiters.get(id) || new Set();
+    waiters.set(id, set.add(done));
+    const t = setTimeout(done, ms);
+    const item = getItem.get(id);
+    if (!item || item.status !== 'pending') done();
+  });
+}
+
+function snapshot() {
+  const now = Date.now();
+  const queue = db.prepare(`SELECT * FROM queue WHERE status = 'pending' OR decided > ?
+    ORDER BY status = 'pending' DESC, id DESC LIMIT 50`).all(now - 3_600_000);
+  const waiting = new Set(queue.filter(q => q.status === 'pending').map(q => q.session_id));
+  const machines = db.prepare('SELECT name, last_seen FROM machines ORDER BY name').all()
+    .map(m => ({ ...m, online: now - m.last_seen < OFFLINE_MS }));
+  const online = new Set(machines.filter(m => m.online).map(m => m.name));
+  const sessions = db.prepare(`SELECT * FROM sessions
+    WHERE status != 'done' OR updated > ? ORDER BY updated DESC`).all(now - 86_400_000)
+    .map(s => (s.status !== 'done' && !online.has(s.machine) ? { ...s, status: 'stale' }
+      : waiting.has(s.id) ? { ...s, status: 'needs_input' } : s));
+  for (const m of machines) m.connected = runners.has(m.name);
+  const launches = db.prepare(`SELECT * FROM launches WHERE status IN ('starting', 'running') OR updated > ?
+    ORDER BY created DESC LIMIT 50`).all(now - 86_400_000);
+  const schedules = db.prepare('SELECT * FROM schedules ORDER BY id').all();
+  return { machines, sessions, queue, launches, schedules, defaultMachine: machineFor(''), started: STARTED, now };
+}
+
+// --- Launches (M4). Runners hold a WebSocket to the hub; the hub relays PTY output to viewers.
+const BUFFER = 256 * 1024; // replayed to a viewer when it attaches
+const DEFAULT_MACHINE = process.env.HARNESS_DEFAULT_MACHINE || '';
+const ITEM_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const runners = new Map(); // machine -> ws
+const viewers = new Map(); // launch id -> Set of ws
+const buffers = new Map(); // launch id -> recent output. ponytail: in memory, lost on hub restart
+const getLaunch = db.prepare('SELECT * FROM launches WHERE id = ?');
+function setLaunch(id, fields) {
+  const keys = Object.keys(fields);
+  db.prepare(`UPDATE launches SET ${keys.map(k => `${k} = ?`).join(', ')}, updated = ? WHERE id = ?`)
+    .run(...keys.map(k => fields[k]), Date.now(), id);
+}
+function toRunner(machine, msg) {
+  const ws = runners.get(machine);
+  if (!ws || ws.readyState !== 1) return false;
+  ws.send(JSON.stringify(msg));
+  return true;
+}
+
+// "pc" matches a runner named "PC-HOME"; exact names always win.
+function machineFor(name) {
+  const names = [...runners.keys()];
+  if (!name) return DEFAULT_MACHINE ? machineFor(DEFAULT_MACHINE) : names.length === 1 ? names[0] : null;
+  const n = name.toLowerCase();
+  return names.find(m => m === name) || names.find(m => m.toLowerCase() === n) || names.find(m => m.toLowerCase().startsWith(n)) || null;
+}
+
+function launch({ repo, item, machine, mode, prompt }, scheduleId = null) {
+  const target = machineFor(machine);
+  if (!target) throw new Error(machine ? `machine "${machine}" is not connected` : 'no machine given and no default (HARNESS_DEFAULT_MACHINE)');
+  item = item || `task-${Date.now().toString(36)}`;
+  if (repo != null && typeof repo !== 'string') throw new Error('repo must be a string');
+  const shown = repo || 'root'; // no repo: a plain session in the runner's repos folder
+  if (!ITEM_RE.test(item)) throw new Error('item must be letters, digits, . _ - (max 64)');
+  if (mode && !['auto', 'ask'].includes(mode)) throw new Error('mode must be auto or ask');
+  const busy = db.prepare(`SELECT machine FROM launches WHERE repo = ? AND item = ? AND status IN ('starting', 'running')`).get(shown, item);
+  if (busy) throw new Error(`${shown} ${item} is already active on ${busy.machine}`);
+  const id = crypto.randomUUID(), now = Date.now();
+  db.prepare(`INSERT INTO launches (id, repo, item, machine, mode, prompt, status, created, updated, schedule_id)
+    VALUES (?, ?, ?, ?, ?, ?, 'starting', ?, ?, ?)`).run(id, shown, item, target, mode || null, prompt ? String(prompt).slice(0, 4000) : null, now, now, scheduleId);
+  toRunner(target, { t: 'launch', id, repo: repo || '', item, mode, prompt });
+  changed();
+  return getLaunch.get(id);
+}
+
+const stopping = new Set(); // launches I asked to stop: their exit is not a failure
+function kill(l) {
+  if (!l || l.status !== 'running' || !toRunner(l.machine, { t: 'kill', id: l.id })) return false;
+  stopping.add(l.id);
+  return true;
+}
+
+// "T-1", "demo T-1" or a launch id prefix -> the newest matching launch, running ones first.
+function findLaunch(text) {
+  const words = String(text || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return null;
+  const all = db.prepare(`SELECT * FROM launches ORDER BY status = 'running' DESC, created DESC LIMIT 200`).all();
+  return all.find(l => l.item.toLowerCase() === words.at(-1) && (words.length === 1 || l.repo.toLowerCase() === words[0]))
+    || (words.length === 1 && words[0].length >= 6 && all.find(l => l.id.startsWith(words[0]))) || null;
+}
+
+// What a launch did lately, for /logs: its session's recent tool calls and Claude's last message.
+// ponytail: from hook events, not the terminal; a raw PTY tail is unreadable once stripped of escapes.
+function recent(l, n = 15) {
+  const sid = l.session_id || '';
+  const acts = db.prepare(`SELECT name, ts, data FROM events WHERE session_id = ? AND name IN ('PreToolUse', 'UserPromptSubmit')
+    ORDER BY id DESC LIMIT ?`).all(sid, n).reverse()
+    .map(e => `${new Date(e.ts).toTimeString().slice(0, 5)} ${activityOf(JSON.parse(e.data))}`);
+  const stop = db.prepare(`SELECT data FROM events WHERE session_id = ? AND name = 'Stop' ORDER BY id DESC LIMIT 1`).get(sid);
+  const last = stop ? String(JSON.parse(stop.data).last_assistant_message || '').trim() : '';
+  return { acts, last: last.length > 1500 ? '…' + last.slice(-1500) : last };
+}
+
+// --- Schedules and the daily digest (M6). Both run on the hub's clock, checked once a minute.
+const DIGEST_AT = process.env.HARNESS_DIGEST_AT ?? '08:00'; // local HH:MM; empty turns the digest off
+const pad = n => String(n).padStart(2, '0');
+
+function addSchedule({ cron: expr, repo, item, machine, mode, prompt }) {
+  cron(expr); // throws on a bad expression
+  if (repo != null && typeof repo !== 'string') throw new Error('repo must be a string');
+  const shown = repo || 'root'; // no repo: a plain session in the runner's repos folder
+  if (!ITEM_RE.test(item || '') || item.length > 50) throw new Error('item must be letters, digits, . _ - (max 50)');
+  if (mode && !['auto', 'ask'].includes(mode)) throw new Error('mode must be auto or ask');
+  const { lastInsertRowid } = db.prepare(`INSERT INTO schedules (cron, repo, item, machine, mode, prompt, created)
+    VALUES (?, ?, ?, ?, ?, ?, ?)`).run(expr.trim().split(/\s+/).join(' '), repo, item, machine || null, mode || null,
+    prompt ? String(prompt).slice(0, 4000) : null, Date.now());
+  changed();
+  return db.prepare('SELECT * FROM schedules WHERE id = ?').get(Number(lastInsertRowid));
+}
+const removeSchedule = id => { const ok = db.prepare('DELETE FROM schedules WHERE id = ?').run(id).changes > 0; changed(); return ok; };
+
+// Each run gets its own item (and so a fresh worktree and branch from the latest origin): nightly-1120-0200.
+// ponytail: those worktrees pile up under .harness-wt until cleanup lands (SPEC §9: removed after merge, on confirm).
+function runSchedule(s, now = new Date()) {
+  const item = `${s.item}-${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`;
+  try {
+    const l = launch({ repo: s.repo, item, machine: s.machine, mode: s.mode, prompt: s.prompt }, s.id);
+    db.prepare('UPDATE schedules SET last_run = ?, last_launch = ?, last_error = NULL WHERE id = ?').run(now.getTime(), l.id, s.id);
+    return l;
+  } catch (err) {
+    db.prepare('UPDATE schedules SET last_run = ?, last_error = ? WHERE id = ?').run(now.getTime(), err.message, s.id);
+    tg.notify(`⏰ Schedule #${s.id} (${s.repo} ${s.item}) could not start: ${err.message}`);
+    throw err;
+  } finally { changed(); }
+}
+
+function digest(now = Date.now()) {
+  const since = now - 86_400_000;
+  const ls = db.prepare('SELECT * FROM launches WHERE created > ? OR updated > ? ORDER BY created').all(since, since);
+  const count = st => ls.filter(l => l.status === st).length;
+  const lines = [`☀️ Harness digest · last 24h`, '',
+    `Launches: ${ls.length}  (🔵 ${count('running') + count('starting')} running · 🏁 ${count('exited')} exited · ⏹ ${count('stopped')} stopped · 🔴 ${count('failed')} failed)`];
+  for (const l of ls.filter(x => x.status === 'failed')) lines.push(`🔴 ${l.repo} ${l.item}: ${clip(l.error || `exit code ${l.code}`, 120)}`);
+  for (const l of ls) {
+    const lane = l.lane ? JSON.parse(l.lane) : null;
+    const g = sdlc.gate(lane);
+    if (g) lines.push(`📋 ${l.repo} ${l.item}: ${g}`);
+    for (const m of lane?.milestones || []) if (m.pr) lines.push(`🔗 ${l.repo} ${l.item} ${m.id}: ${m.pr}`);
+  }
+  const pending = db.prepare(`SELECT created FROM queue WHERE status = 'pending' ORDER BY created`).all();
+  lines.push('', pending.length ? `Needs you: ${pending.length} (oldest ${Math.round((now - pending[0].created) / 60_000)}m)  /queue` : 'Needs you: nothing');
+  const ran = db.prepare('SELECT * FROM schedules WHERE last_run > ?').all(since);
+  if (ran.length) lines.push(`Schedules: ${ran.map(s => `#${s.id} ${s.item}${s.last_error ? ' ❌' : ' ✅'}`).join(', ')}`);
+  return lines.join('\n');
+}
+
+// A pending item gets one reminder after HARNESS_REMIND_MIN, so nothing sits unseen behind a missed ping.
+const REMIND_MS = Number(process.env.HARNESS_REMIND_MIN || 15) * 60_000;
+function minute(now = new Date()) {
+  for (const s of db.prepare('SELECT * FROM schedules').all()) {
+    let due = false;
+    try { due = cron(s.cron)(now); } catch {}
+    if (due && !(s.last_run && Math.floor(s.last_run / 60_000) === Math.floor(now.getTime() / 60_000))) {
+      try { runSchedule(s, now); } catch {}
+    }
+  }
+  if (DIGEST_AT && `${pad(now.getHours())}:${pad(now.getMinutes())}` === DIGEST_AT) tg.notify(digest(now.getTime()));
+  for (const q of db.prepare(`SELECT * FROM queue WHERE status = 'pending' AND reminded IS NULL AND created < ?`).all(now.getTime() - REMIND_MS)) {
+    db.prepare('UPDATE queue SET reminded = ? WHERE id = ?').run(now.getTime(), q.id);
+    tg.queued(q, true);
+  }
+}
+// Fires at the start of each minute; ponytail: a hub that is down at the time skips that run.
+if (process.env.HARNESS_TICK_MS) setInterval(minute, Number(process.env.HARNESS_TICK_MS)).unref(); // tests
+else setTimeout(function tick() { minute(); setTimeout(tick, 60_000 - (Date.now() % 60_000)); }, 60_000 - (Date.now() % 60_000)).unref();
+function finish(id, code, error) {
+  const status = stopping.delete(id) ? 'stopped' : code === 0 ? 'exited' : 'failed';
+  setLaunch(id, { status, code: code ?? null, error: error || null });
+  if (status === 'failed') db.prepare(`UPDATE sessions SET status = 'failed', activity = ? WHERE launch_id = ? AND status != 'done'`)
+    .run(error || `exited with code ${code}`, id);
+  for (const v of viewers.get(id) || []) v.send(`\r\n\x1b[2m[harness: ${error || `exited with code ${code}`}]\x1b[0m\r\n`);
+  for (const q of db.prepare(`SELECT id FROM queue WHERE launch_id = ? AND status = 'pending' AND kind IN ('prompt', 'reply', 'grant')`).all(id))
+    decide(q.id, 'expired', 'launch ended');
+  tg.exited(getLaunch.get(id));
+  changed();
+}
+
+function onRunner(ws, machine) {
+  runners.get(machine)?.close(4000, 'replaced');
+  runners.set(machine, ws);
+  seen.run(machine, Date.now());
+  changed();
+  ws.on('message', raw => {
+    let m;
+    try { m = JSON.parse(raw); } catch { return; }
+    if (m.t === 'reply') { const a = asks.get(m.req); if (a && a.machine === machine) a.done(m.error, m.data); return; }
+    if (m.t === 'hello') { // launches the runner no longer has died with it
+      const alive = new Set(Array.isArray(m.ptys) ? m.ptys : []);
+      for (const l of db.prepare(`SELECT id FROM launches WHERE machine = ? AND status = 'running'`).all(machine))
+        if (!alive.has(l.id)) finish(l.id, null, 'runner restarted');
+      return;
+    }
+    if (m.t === 'adopted' && typeof m.id === 'string') { // an `hc` session started in my own terminal
+      const now = Date.now();
+      db.prepare(`INSERT OR IGNORE INTO launches (id, repo, item, machine, mode, status, cwd, branch, created, updated)
+        VALUES (?, ?, ?, ?, 'terminal', 'running', ?, ?, ?, ?)`)
+        .run(m.id, String(m.repo || 'hc'), String(m.item || 'hc'), machine, String(m.cwd || ''), m.branch ? String(m.branch) : null, now, now);
+      return changed();
+    }
+    const l = m.id && getLaunch.get(m.id);
+    if (!l || l.machine !== machine) return;
+    if (m.t === 'out' && typeof m.data === 'string') {
+      const buf = (buffers.get(l.id) || '') + m.data;
+      buffers.set(l.id, buf.length > BUFFER ? buf.slice(-BUFFER) : buf);
+      for (const v of viewers.get(l.id) || []) v.send(m.data);
+    } else if (m.t === 'launched') {
+      setLaunch(l.id, { status: 'running', cwd: String(m.cwd || ''), branch: String(m.branch || '') });
+      changed();
+    } else if (m.t === 'launch_failed') finish(l.id, null, String(m.error || 'launch failed'));
+    else if (m.t === 'exit') finish(l.id, Number(m.code));
+    else if (m.t === 'lane') onLane(l, m.lane);
+  });
+  ws.on('close', () => { if (runners.get(machine) === ws) { runners.delete(machine); changed(); } });
+}
+
+// Ask a runner something and wait for its { t: 'reply', req } (timelines, history).
+const asks = new Map();
+let askSeq = 0;
+function askRunner(machine, msg, ms = 20_000) {
+  return new Promise((resolve, reject) => {
+    const req = ++askSeq;
+    const t = setTimeout(() => { asks.delete(req); reject(new Error(`${machine} did not answer`)); }, ms);
+    asks.set(req, { machine, done: (err, data) => { clearTimeout(t); asks.delete(req); err ? reject(new Error(err)) : resolve(data); } });
+    if (!toRunner(machine, { ...msg, req })) asks.get(req).done(`${machine} is not connected`);
+  });
+}
+
+// A session's Gantt data: the runner reads the transcript, the hub adds the time it waited on me.
+async function sessionTimeline(machine, file) {
+  const tl = await askRunner(machine, { t: 'timeline', file });
+  const sid = String(file).split(/[\\/]/).pop().replace(/\.jsonl$/, '');
+  tl.waits = db.prepare(`SELECT kind, why, summary, created, decided, status FROM queue WHERE session_id = ? ORDER BY created`).all(sid)
+    .map(q => ({ start: q.created, end: q.decided || Date.now(), kind: q.kind, label: q.why || q.kind, summary: clip(q.summary, 200), status: q.status }));
+  tl.session = getSession.get(sid) || null;
+  tl.machine = machine;
+  return tl;
+}
+
+function onViewer(ws, id, readOnly) {
+  const l = id && getLaunch.get(id);
+  if (!l) return ws.close(4404, 'unknown launch');
+  const set = viewers.get(id) || new Set();
+  viewers.set(id, set.add(ws));
+  if (buffers.has(id)) ws.send(buffers.get(id));
+  ws.on('message', raw => {
+    let m;
+    try { m = JSON.parse(raw); } catch { return; }
+    if (readOnly) return;
+    if (m.t === 'input' && typeof m.data === 'string') toRunner(l.machine, { t: 'input', id, data: m.data.slice(0, 8192) });
+    else if (m.t === 'resize') toRunner(l.machine, { t: 'resize', id, cols: m.cols | 0, rows: m.rows | 0 });
+  });
+  ws.on('close', () => { set.delete(ws); if (!set.size) viewers.delete(id); });
+}
+
+const tg = require('./telegram').create({
+  snapshot, decide, launch, item: id => getItem.get(id), findLaunch, kill, recent, digest,
+  addSchedule, removeSchedule, getLaunch: id => getLaunch.get(id),
+  itemByMsg: msg => db.prepare('SELECT * FROM queue WHERE tg_msg = ?').get(msg),
+  setMsg: (id, msg) => db.prepare('UPDATE queue SET tg_msg = ? WHERE id = ?').run(msg, id),
+});
+
+// SSE: tell clients something changed; they re-fetch the snapshot.
+const clients = new Set();
+let pending = null;
+function changed() {
+  if (pending) return;
+  pending = setTimeout(() => { // ponytail: 200ms debounce, coalesces event bursts
+    pending = null;
+    for (const res of clients) res.write('data: changed\n\n');
+  }, 200);
+}
+setInterval(changed, 15_000).unref(); // also refresh offline/stale state
+
+function body(req, max = 1e6) {
+  return new Promise((resolve, reject) => {
+    let s = '';
+    req.on('data', c => { s += c; if (s.length > max) req.destroy(); });
+    req.on('end', () => { try { resolve(JSON.parse(s || '{}')); } catch (err) { reject(err); } });
+    req.on('error', reject);
+  });
+}
+
+// Code pushed from the Mac (`npm run deploy:win`): overwrite Harness's own files, then restart hub
+// and runner through start-harness.ps1. Only code paths, never harness.db or the token files, and
+// never without a token. Restarting the runner kills the agents running on this machine, so it
+// refuses while any are, unless forced.
+const UPDATABLE = /^(?:(?:ui|app)\/[\w.-]+|[\w. -]+\.(?:js|json|ps1|cmd|md))$/;
+function update({ files, force } = {}) {
+  if (!TOKEN) throw new Error('updates need HARNESS_TOKEN');
+  const entries = Object.entries(files || {});
+  if (!entries.length) throw new Error('no files');
+  const bad = entries.find(([f, b64]) => !UPDATABLE.test(f) || f.split('/').includes('..') || typeof b64 !== 'string');
+  if (bad) throw new Error(`refusing ${bad[0]}`);
+  const here = process.env.HARNESS_MACHINE;
+  const busy = here && db.prepare(`SELECT repo, item FROM launches WHERE machine = ? AND status IN ('starting', 'running')`).all(here);
+  if (busy?.length && !force) throw new Error(`${busy.length} agent(s) running on ${here} (${busy.map(l => `${l.repo} ${l.item}`).join(', ')}): a restart would stop them. Use --force`);
+  for (const [f, b64] of entries) {
+    const dst = path.join(__dirname, f);
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    fs.writeFileSync(dst, Buffer.from(b64, 'base64'));
+  }
+  const script = path.join(__dirname, 'start-harness.ps1');
+  const restart = process.platform === 'win32' && fs.existsSync(script);
+  if (restart) setTimeout(() => {
+    // A child of this hub dies with it (libuv puts children in a kill-on-close job; a detached PowerShell
+    // gets no console and exits without running the script), so WMI starts the restart outside the hub.
+    const q = s => `'${s.replace(/'/g, "''")}'`; // PowerShell single-quoted literal
+    const run = `powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "& ${q(script)} *> ${q(path.join(__dirname, 'restart.log'))}"`;
+    const p = require('node:child_process').spawn('powershell', ['-NoProfile', '-Command',
+      `Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = ${q(run)}; CurrentDirectory = ${q(__dirname)} }`],
+      { cwd: __dirname, stdio: 'ignore', windowsHide: true });
+    p.on('error', err => console.error('[hub] restart failed:', err.message));
+    p.unref();
+  }, 500);
+  console.log(`[hub] update: ${entries.length} file(s) written${restart ? ', restarting' : ''}`);
+  return { written: entries.length, restart };
+}
+
+// Every API call needs the token: header for runners and fetch(), ?token= for EventSource.
+const authed = req => !TOKEN || req.headers.authorization === `Bearer ${TOKEN}`
+  || new URL(req.url, 'http://x').searchParams.get('token') === TOKEN;
+const json = (res, code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = req.url.split('?')[0];
+    if (req.method === 'GET' && (url === '/' || url === '/index.html')) {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      return fs.createReadStream(path.join(__dirname, 'ui', 'index.html')).pipe(res);
+    }
+    if (req.method === 'GET' && VENDOR[url]) {
+      res.writeHead(200, { 'content-type': url.endsWith('.css') ? 'text/css' : 'text/javascript', 'cache-control': 'max-age=86400' });
+      return fs.createReadStream(path.join(__dirname, 'node_modules', VENDOR[url])).pipe(res);
+    }
+    if (!authed(req)) return json(res, 401, { error: 'unauthorized' });
+
+    if (req.method === 'POST' && url === '/heartbeat') {
+      const b = await body(req);
+      if (!b.machine) return json(res, 400, { error: 'machine required' });
+      seen.run(b.machine, Date.now());
+      changed();
+      return json(res, 200, { ok: true });
+    }
+    if (req.method === 'POST' && url === '/events') {
+      const b = await body(req);
+      for (const ev of Array.isArray(b) ? b : [b]) ingest(ev);
+      changed();
+      return json(res, 200, { ok: true });
+    }
+    if (req.method === 'GET' && url === '/api/snapshot') return json(res, 200, snapshot());
+    if (req.method === 'GET' && url === '/stream') {
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
+      res.write('data: changed\n\n');
+      clients.add(res);
+      req.on('close', () => clients.delete(res));
+      return;
+    }
+    if (req.method === 'POST' && url === '/api/queue') {
+      const id = enqueue(await body(req));
+      changed();
+      return json(res, 200, { id });
+    }
+    if (req.method === 'POST' && url === '/api/launch') return json(res, 200, launch(await body(req)));
+    const k = url.match(/^\/api\/launch\/([\w-]+)\/kill$/);
+    if (k && req.method === 'POST') return kill(getLaunch.get(k[1])) ? json(res, 200, { ok: true }) : json(res, 409, { error: 'not running' });
+    if (req.method === 'POST' && url === '/api/schedules') return json(res, 200, addSchedule(await body(req)));
+    const sc = url.match(/^\/api\/schedules\/(\d+)(\/run)?$/);
+    if (sc && req.method === 'DELETE') return removeSchedule(Number(sc[1])) ? json(res, 200, { ok: true }) : json(res, 404, { error: 'not found' });
+    if (sc && sc[2] && req.method === 'POST') {
+      const s = db.prepare('SELECT * FROM schedules WHERE id = ?').get(Number(sc[1]));
+      return s ? json(res, 200, runSchedule(s)) : json(res, 404, { error: 'not found' });
+    }
+    if (req.method === 'GET' && url === '/api/timeline') {
+      const q = new URL(req.url, 'http://x').searchParams;
+      return json(res, 200, await sessionTimeline(q.get('machine'), q.get('file')));
+    }
+    if (req.method === 'GET' && url === '/api/repos') { // git repos on one machine, for the New task picker
+      const name = new URL(req.url, 'http://x').searchParams.get('machine');
+      return json(res, 200, await askRunner(machineFor(name) || name, { t: 'repos' }));
+    }
+    if (req.method === 'GET' && url === '/api/history') { // recent transcripts on every connected machine
+      const known = new Set(db.prepare('SELECT id FROM sessions').all().map(s => s.id));
+      const lists = await Promise.all([...runners.keys()].map(m => askRunner(m, { t: 'history' })
+        .then(list => list.map(h => ({ ...h, machine: m, known: known.has(h.session_id) })), err => [{ machine: m, error: err.message }])));
+      return json(res, 200, lists.flat().sort((a, b) => (b.mtime || 0) - (a.mtime || 0)));
+    }
+    if (req.method === 'GET' && url === '/api/reports') { // scheduled-job reports on every connected machine
+      const lists = await Promise.all([...runners.keys()].map(m => askRunner(m, { t: 'reports' })
+        .then(list => list.map(r => ({ ...r, machine: m })), err => [{ machine: m, unreachable: err.message }])));
+      return json(res, 200, lists.flat());
+    }
+    if (req.method === 'GET' && url === '/api/report') {
+      const q = new URL(req.url, 'http://x').searchParams;
+      return json(res, 200, await askRunner(q.get('machine'), { t: 'report', file: q.get('file') }));
+    }
+    if (req.method === 'POST' && url === '/api/update') return json(res, 200, update(await body(req, 20e6)));
+    if (req.method === 'POST' && url === '/api/digest') { tg.notify(digest()); return json(res, 200, { text: digest() }); }
+    const m = url.match(/^\/api\/queue\/(\d+)\/(wait|decide)$/);
+    if (m && req.method === 'GET' && m[2] === 'wait') {
+      const s = Math.min(Number(new URL(req.url, 'http://x').searchParams.get('s')) || 25, 55);
+      const item = await wait(Number(m[1]), s * 1000);
+      return item ? json(res, 200, { status: item.status, note: item.note, answers: item.answers ? JSON.parse(item.answers) : undefined })
+        : json(res, 404, { error: 'not found' });
+    }
+    if (m && req.method === 'POST' && m[2] === 'decide') {
+      const b = await body(req);
+      const ok = decide(Number(m[1]), b.status, b.note, b.answers);
+      changed();
+      return json(res, ok ? 200 : 409, ok ? { ok } : { error: 'already decided' });
+    }
+    json(res, 404, { error: 'not found' });
+  } catch (err) {
+    json(res, 400, { error: String(err.message || err) });
+  }
+});
+
+const VENDOR = {
+  '/vendor/xterm.js': '@xterm/xterm/lib/xterm.js',
+  '/vendor/xterm.css': '@xterm/xterm/css/xterm.css',
+  '/vendor/addon-fit.js': '@xterm/addon-fit/lib/addon-fit.js',
+};
+
+const wss = new WebSocketServer({ noServer: true, maxPayload: 32 << 20 }); // timelines of long sessions are big
+server.on('upgrade', (req, socket, head) => {
+  const u = new URL(req.url, 'http://x');
+  if (!authed(req) || !['/runner', '/term'].includes(u.pathname)) {
+    socket.end('HTTP/1.1 401 Unauthorized\r\n\r\n');
+    return;
+  }
+  wss.handleUpgrade(req, socket, head, ws => (u.pathname === '/runner'
+    ? onRunner(ws, u.searchParams.get('machine') || 'unknown')
+    : onViewer(ws, u.searchParams.get('id'), u.searchParams.get('ro') === '1')));
+});
+
+server.listen(PORT, HOST, () => console.log(`[hub] http://${HOST}:${PORT}  db=${DB_PATH}`));

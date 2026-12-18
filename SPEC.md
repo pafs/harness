@@ -1,0 +1,221 @@
+---
+type: spec
+status: draft
+created: 2026-11-19
+updated: 2026-11-19
+tags: [harness, agents, product-spec]
+---
+
+# Agent Harness: Product Spec (v1)
+
+A dispatcher console for every coding agent I run. It shows what each agent is doing, sends anything that needs me to one queue I can answer from the Mac or my phone, and moves work through a file-based SDLC plugin. It can also launch work remotely on the Windows PC at home, which runs 24/7.
+
+## 1. Questionnaire decisions
+
+| Topic | Decision |
+|---|---|
+| Agents in scope | Claude Code sessions (including subagents and workflows), plus other LLM CLIs (Codex, Aider and similar) |
+| Form | Desktop app on **Electron + React**, with the same UI served as a mobile web page |
+| Machines | Mac (daily driver) and Windows PC (always on) |
+| Hub (holds the state) | **Windows PC** |
+| Core jobs | Watch status, act on "needs you", orchestrate work, launch remotely |
+| Remote channels | Telegram bot, mobile web UI, schedules (cron) |
+| Status capture | Claude Code hooks, plus a PTY wrapper for other CLIs |
+| Work pipeline | file-based SDLC plugin: SPEC → DESIGN → TEST-PLAN → PLAN → BUILD → PR → VERIFY |
+| Isolation | One git worktree and branch per task |
+| Autonomy | Edits run automatically; risky actions ask me first |
+| Notifications | Telegram for "needs input" and for done/failed, plus a daily digest |
+| v1 panels | Sessions list, SDLC lanes, action queue |
+| Terminal | Live attach through an xterm view I can type into |
+| Network | Tailscale |
+| Success bar | All three: no missed prompts, 5+ agents in parallel, launch and approve end to end from the phone |
+
+## 2. Problem
+
+I run several agents at once across two machines. Today:
+- An agent blocks on a permission prompt or question and sits idle for a long time before I notice.
+- I can't tell at a glance which session is doing what, which branch it's on, or where a work item is in the SDLC.
+- I can't start or steer work when I'm away from the Mac, even though the Windows PC is always on.
+
+## 3. Goals and non-goals
+
+**Goals (v1)**
+1. Show every agent session on both machines with its live status in a single view.
+2. Put every permission prompt and question into one action queue that I can answer from the desktop app, the phone web UI or Telegram.
+3. Show each work item as a lane through a file-based SDLC plugin stages, with approval gates as queue items.
+4. Launch an agent on a work item, in its own worktree, on either machine, including from my phone.
+5. Run scheduled jobs on the hub.
+
+**Non-goals (v1)**: machine resource monitor (CPU, RAM, disk), token and cost tracking, CI and pipeline views, multiple users or a team, hosting in the cloud, containers. All of these are candidates for v2.
+
+## 4. Users and core flows
+
+The only user is me.
+
+- **F1 Morning check (Mac):** I open the app and see "Needs you (3)" at the top. I approve a PLAN, answer a question and deny a `git push --force`. The agents carry on.
+- **F2 Launch from phone:** In Telegram I send `/run repo-x ADO-1234`. The hub picks a machine, creates a worktree, and starts Claude Code with `/<plugin>:sdlc ADO-1234`. I get a Telegram message each time a gate opens and approve it with an inline button. In the end I get "PR opened" with a link.
+- **F3 Blocked agent:** An agent hits a permission prompt for a risky action. Within a few seconds I get a Telegram ping with Approve, Deny and Open buttons, and the desktop session card turns amber.
+- **F4 Deep dive:** I click a session card and an xterm attaches to its live PTY. I type into it, then detach. The agent never notices.
+- **F5 Nightly:** A schedule runs the test suite or a triage job at 02:00, and the 08:00 digest reports the result.
+
+## 5. Architecture
+
+```
+            Phone (Telegram / browser over Tailscale)
+                         │
+┌────────────── Windows PC (always on) ──────────────┐
+│  hub: Node/TS service                              │
+│   - SQLite (sessions, events, work items, queue)   │
+│   - WebSocket and REST API                         │
+│   - Telegram bot, cron scheduler, digest           │
+│   - serves the React UI (mobile web)               │
+│  node: local agent runner (PTY, worktrees, hooks)  │
+└──────────────────────────┬─────────────────────────┘
+                           │ Tailscale
+┌──────────────────────────┴─────────────────────────┐
+│ Mac                                                │
+│  node: agent runner (PTY, worktrees, hooks)        │
+│  Electron app: React UI (same bundle) → hub WS     │
+└────────────────────────────────────────────────────┘
+```
+
+**Components**
+- **hub**: the single source of truth. It holds the state, makes decisions and connects to Telegram. When the hub is unreachable, nodes buffer events and replay them once it is back. The buffer is saved to `runner-queue.json` when a send fails and when the node stops, so a restart keeps it.
+- **node**: a daemon on each machine. It spawns agents under `node-pty` (ConPTY on Windows), manages worktrees, receives hook events on `localhost`, streams PTY bytes to attached viewers, and reports a heartbeat.
+- **UI**: one React bundle, wrapped by Electron on the Mac (native notifications and tray), and served by the hub to the phone.
+- **Hooks**: a small `harness-hook` CLI that Claude Code calls from its `settings.json` hooks.
+
+## 6. Status capture
+
+**Claude Code** (accurate, driven by hooks):
+
+| Hook | Effect |
+|---|---|
+| `SessionStart` / `SessionEnd` | Register or close the session (cwd, branch, model, machine) |
+| `UserPromptSubmit`, `PostToolUse` | Status → *running*, update the last activity line |
+| `PreToolUse` / `PermissionRequest` | Check the risk policy and any batch grants (see §7). If the action is risky, create a queue item and ping me. How the decision gets back depends on how the session started (see "Approval delivery" below) |
+| `Notification` | Status → *needs input*, create a queue item |
+| `Stop` / `SubagentStop` | Status → *idle* or *done*, store the summary |
+
+**Approval delivery** (there is no deadline for me to answer):
+- **Sessions the harness started** (the main path): the hook does not block. It records the queue item and returns, so Claude Code shows its normal permission prompt, which waits with no time limit. When I answer from the app, the phone or Telegram, the node types the matching key into the session's PTY.
+- **Sessions I started with `hc`** count as harness-started: `hc` runs Claude Code in the node's PTY (§11).
+- **Sessions I started myself**: the hook blocks and long-polls the hub, with a long `timeout` in `settings.json` (60 minutes by default). When it expires, the session falls back to the normal terminal prompt. The queue item stays open and is marked "answer in terminal".
+- If the hub is down, the hook returns at once and the normal prompt takes over.
+
+**Other CLIs** (best effort): they run under the node's PTY wrapper, with a regex adapter per tool for "waiting for input", plus an idle heuristic (no output for N seconds and a prompt-like last line).
+
+**Session states:** `starting → running ⇄ needs_input → idle | done | failed | stale` (stale means no heartbeat for 60 seconds).
+
+## 7. Autonomy and risk policy
+
+The default is that edits, reads, tests and builds run automatically, and the following go to the queue:
+- `git push`, force push, branch delete, merge, PR create or merge
+- deploys, `terraform apply`, package publish
+- deletion outside the worktree, writes outside the worktree
+- MCP tools that write to external systems (Jira, ADO, Slack, email)
+- SDLC gate approvals (SPEC, DESIGN, PLAN, milestone approve, VERIFY seal)
+
+The policy lives in a single `policy.yaml` on the hub, written as allow and ask rules matched on tool name, command pattern and path. I can override it per task when I launch it.
+
+**Batch grants**: when a gate is approved, the hub offers the follow-up actions declared for that stage under `grants` in `policy.json`, and one tap accepts them. They are scoped to that item's worktree and branch. For example, approving the PLAN lets that branch push and open a PR. Force push, PR merge, deploys and anything outside the worktree always ask, whatever has been granted.
+
+## 8. SDLC lanes
+
+- A **work item** is an ADO or Jira ID, a repo, and an optional machine. It owns one worktree, one branch and one or more sessions.
+- The lane stations are SPEC, DESIGN (only at full depth, otherwise skipped), TEST-PLAN, PLAN, BUILD (one dot per milestone), PR, VERIFY.
+- Stage state is read from the repo's `sdlc/` folder (the same source as the plugin's status command) and from hook events. Gates appear as queue items.
+- Sort order: Needs you, then Running, then Idle, then Done.
+- Lane actions: open the doc, open the terminal, approve the gate, re-run a stage, stop.
+
+## 9. Worktrees
+
+- Path: `<repo>/../.harness-wt/<item-id>`, on branch `harness/<item-id>`, created after `git fetch` from the latest `origin/<base>`.
+- Before a push or PR: `git pull --rebase` onto `origin/<base>`. A conflict becomes a queue item.
+- Each item is pinned to one machine; the hub blocks a launch if the branch is active elsewhere.
+- The node creates the worktree on launch. It is removed only after the PR has merged and I confirm, never automatically while uncommitted changes exist.
+- A per-repo slot limit (4 by default) queues extra launches, and the dashboard shows the slot usage.
+
+## 10. Remote control
+
+**Telegram bot** (it accepts messages only from my chat ID and ignores everything else):
+`/run <repo> <item> [mac|pc] [auto|ask]`, `/status`, `/queue`, `/logs <id>`, `/stop <id>`, `/schedule list|add|rm`.
+Queue items arrive as messages with inline Approve, Deny and Reply buttons. Reply sends free text back to the agent.
+
+**Mobile web**: the same UI over Tailscale, with a layout tuned for the queue and the lanes. There is no terminal typing on the phone in v1; it is read-only there.
+
+**Schedules**: cron expressions on the hub, each mapping to a launch spec (repo, prompt or SDLC command, machine, autonomy).
+
+**Daily digest** at 08:00 through Telegram: what ran, what finished or failed, open queue items and PRs opened.
+
+## 11. UI (v1)
+
+Three columns, dark theme, dense layout modelled on the reference screenshot:
+1. **Sessions rail**: one card per session showing machine, item, status colour, elapsed time, the last 3 output lines and the current tool. Click a card to attach a terminal.
+2. **SDLC lanes**: the "Needs you (N)" group first, then the rest.
+3. **Action queue**: grouped by item, each with Approve, Deny or Reply, and the diff or command preview inline. A "Run all pending" button handles batched launches.
+
+The top bar shows counts (running, needs you, failed), the machines that are online, and a new-task button.
+
+Added after v1:
+- **Session timeline:** clicking any session or launch card, or a session in **History**, opens a Gantt chart. It has a row per turn and per sub-agent, stage bands, approval and PR marks, the time spent waiting on me, and folded idle gaps.
+- **`hc` (mirrored terminal):** `hc [claude args]` in any terminal asks the local node (WebSocket `127.0.0.1:7801/attach`) to start Claude Code in that folder in a PTY, with no worktree or branch. Both the terminal and the app type into the same PTY. The hub records it as a launch with mode `terminal` (repo = folder name, item `hc-xxxx`), so attach, Stop and queue answers work as for launched sessions. Closing the terminal leaves Claude running; the last resize wins when the two views differ; a node restart ends it. Without a node, `hc` runs plain `claude`.
+- **New task:** pick the machine first. **Repo** then lists that machine's git repos. Empty means a plain session in its repos folder, with no worktree or branch.
+
+## 12. Security
+
+- No port is exposed beyond Tailscale. The hub binds to its Tailscale IP, and nodes authenticate with a pre-shared token.
+- The Telegram bot uses a chat ID allowlist. Text arriving from Telegram is treated as task input and never as policy changes.
+- Secrets (bot token, node token) live in the OS keychain or the Windows Credential Manager, never in SQLite or logs.
+- The PTY attach is available only from the desktop app, and on the phone it is read-only.
+- The node's `/attach` endpoint (for `hc`) listens on `127.0.0.1` only and refuses any request with an `Origin` header, so a web page can't start Claude through it.
+
+## 13. Success criteria (v1)
+
+1. **No missed prompts.** For every needs-input or risky-action event, the Telegram ping arrives within 10 seconds, and no agent stays blocked for more than 5 minutes without me having been notified.
+2. **Parallel work.** I can run at least 5 agents at once across the Mac and the PC with correct status on every card, and the UI updates within 2 seconds.
+3. **Phone end to end.** I can launch an SDLC item from Telegram and drive it from SPEC to PR using only Telegram buttons and the phone web UI.
+
+## 14. Milestones
+
+| # | Deliverable | Proves |
+|---|---|---|
+| M1 | hub and node skeleton, SQLite, hooks to session registry, basic Electron session list | Live status for Claude Code |
+| M2 ✅ | Risk policy (`policy.json`), blocking PreToolUse approval for risky calls (60 min, then terminal prompt), action queue in the UI, token login | Approve from the desktop |
+| M3 ✅ | Telegram bot: pings for queue items with Approve / Deny / Terminal buttons, reply to deny with a note, ping when a long turn finishes, `/status`, `/queue` | Success criterion 1 |
+| M4 ✅ | Worktree launcher, Claude Code in a PTY, live xterm attach (read-only on phones), Stop, answering Claude's own permission prompts in launched sessions from the queue or Telegram (typed into the PTY), Telegram `/run`, exit/failed/stopped pings | Launch and deep dive; success criterion 3 apart from the lanes |
+| M5 ✅ | SDLC lanes from `sdlc/` state, gates as queue items (reply to a stopped agent; AskUserQuestion answered through the hook), **batch grants** offered when a stage is approved | Lanes view; success criterion 3 apart from the phone layout |
+| M6 ✅ | Phone layout, schedules (cron on the hub, Telegram `/schedule`), 08:00 digest, `/logs`, `/stop`, one reminder for items pending 15 min. **Other-CLI adapter deferred** until another CLI is in regular use | Success criterion 3; criterion 2 needs the PC hub |
+
+## 15. Decisions and remaining risks
+
+- **Claude Code on Windows**: installed on the PC by `setup-windows.ps1` (2026-11-19); a launched session there is not smoke-tested yet.
+- **Windows setup findings** (2026-11-19/20, Windows PowerShell 5.1, Russian locale):
+  - Scripts must be ASCII (5.1 reads BOM-less files as ANSI), `"$var:"` inside a string is a parse error (use `${var}`), and a function named `Winget` shadows `winget` (names ignore case), which recursed until the call stack overflowed.
+  - With `ErrorActionPreference = Stop`, redirecting a program's stderr throws, so the silent checks run with `Continue`.
+  - The default execution policy blocks `.\script.ps1`, so everything starts with `-ExecutionPolicy Bypass`.
+  - A pid file isn't enough to stop the old hub, because a hub started another way keeps the port. `start-harness.ps1` stops every `node` process running `hub.js` or `runner.js`.
+  - Explorer runs a `.cmd` inside a zip from a temp folder with only that file, and Extract All nests a folder, so `Install Harness.cmd` checks that `setup-windows.ps1` is next to it.
+  - Team workspaces list submodules as `git@github.com:`, so without an SSH key git rewrites them to HTTPS and signs in with gh.
+- **Multi-repo tasks**: a task on a workspace repo (`.gitmodules`) gives each checked-out submodule a worktree on the same `harness/<item>` branch from its latest origin. These are worktrees of the existing clones, so nothing is cloned again. Grants still apply, because the submodule worktrees sit inside the launch's folder. Every checked-out submodule gets one, touched or not, and none are cleaned up yet.
+- **Updating the PC** (`deploy.js` -> `POST /api/update`): it accepts only Harness's own code paths, needs the token, and refuses while agents run on the hub's machine. The restart from inside the hub (a detached `powershell -File start-harness.ps1`) hasn't been seen to work yet; diagnosis is pending, using `restart.log`.
+- **Approval timeout**: there is no deadline. Sessions the harness started wait at the normal prompt and the answer is typed into the PTY; sessions started outside the harness get a 60-minute blocking hook as a fallback; gate approvals cover their follow-up actions (§6, §7). Risk: matching the prompt's keys depends on Claude Code's prompt layout, so pin that in an M2 test.
+- **Default machine**: `/run` without a target always goes to the **Windows PC**.
+- **Repo sync**: each machine keeps its own clones and works on different tasks. Git through the remote is the sync mechanism:
+  - before a task starts: `git fetch` and a new branch from the latest `origin/<base>`
+  - before PR or push: `git pull --rebase` onto `origin/<base>`. A rebase conflict becomes a queue item for me to resolve, never an automatic resolution.
+  - two machines never share a branch; the hub refuses to launch an item whose branch is already active on the other machine.
+- **M2 hook findings** (Claude Code hooks docs, 2026-11-19): `PreToolUse` "ask" forces the terminal prompt even in auto mode, and a timed-out hook falls back to the normal flow. Not documented: whether the terminal dialog is shown while a `PermissionRequest` hook runs, and whether "ask" triggers `PermissionRequest` too. So M2 blocks only in `PreToolUse` and treats `PermissionRequest` as display-only.
+- **M4 findings** (real Claude Code 2.1.300 run, 2026-11-19): typing `1` picks "Yes" in the permission dialog, including the 4-option Bash dialog, and Esc refuses. Every new worktree gets a "trust this folder?" dialog with "No, exit" selected first, so the launcher sends Down and then Enter. If that layout changes, the launch exits visibly. A runner started from inside Claude Code leaks `CLAUDE_CODE_CHILD_SESSION` and similar variables (which turns off transcripts), so the launcher strips them.
+- **M5 findings** (real Claude Code 2.1.300 run, 2026-11-19):
+  - A `PreToolUse` hook can answer AskUserQuestion: return `permissionDecision: allow` with `updatedInput: {questions, answers: {"<question>": "<answer>"}}` and Claude takes it as my answer. Checked twice with different answers. Questions therefore need no key typing.
+  - SDLC gates are open questions in plain text, followed by a stop, so a gate is a "reply" item: my text is typed into the PTY as the next prompt.
+  - Some plugins keep running tools after Claude stops, so only a new prompt, a new stop or the session ending clears a pending reply.
+  - **Grants need one extra tap.** Lane state comes from frontmatter the agent can write itself, so an approved stage only *offers* the grant, and I accept it. Otherwise an agent could set `status: approved` and grant itself `git push`.
+  - The lane reads frontmatter `status:` only, so an approved-stale artifact still shows as approved.
+  - Each milestone's PR shows on its own station; there is no separate PR station.
+- **M6 notes:**
+  - `/logs` shows recent tool calls and Claude's last message from hook events, not a terminal tail. Claude's screen is unreadable once its escape codes are stripped.
+  - Each scheduled run is its own item, so it gets a fresh worktree. A run that falls while the hub is down is skipped.
+  - Secrets are still environment variables and `~/.harness-*` files, not the OS keychain (§12).
+- **Detecting state in other CLIs** is heuristic, so the UI shows a "maybe waiting" badge.

@@ -1,0 +1,932 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Harness</title>
+<link rel="stylesheet" href="/vendor/xterm.css">
+<script src="/vendor/xterm.js"></script>
+<script src="/vendor/addon-fit.js"></script>
+<style>
+  :root {
+    --bg: #0e1014; --panel: #161a21; --line: #252b35; --text: #d8dee9; --dim: #7d8696;
+    --running: #4c9aff; --needs: #f5a524; --idle: #8b95a7; --done: #3fb950; --failed: #f85149; --stale: #6e5aa8;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.4 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { position: sticky; top: 0; display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center;
+    padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line); z-index: 1; }
+  header h1 { font-size: 14px; margin: 0 8px 0 0; }
+  .pill { padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--dim); white-space: nowrap; }
+  .pill b { color: var(--text); }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
+  .conn { margin-left: auto; color: var(--dim); }
+  main { padding: 12px 16px; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 420px); gap: 0 24px; }
+  @media (max-width: 800px) { main { grid-template-columns: 1fr; } #queue { order: -1; } }
+  .q { --c: var(--needs); }
+  .q.done { opacity: .55; --c: var(--idle); }
+  .why { color: var(--needs); font-size: 12px; font-weight: 600; }
+  .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  button { font: inherit; font-size: 12px; padding: 4px 12px; border-radius: 4px; border: 1px solid var(--line);
+    background: #1f2530; color: var(--text); cursor: pointer; }
+  button:hover { border-color: var(--dim); }
+  button.allow { background: #1d3b27; border-color: #2f6b40; }
+  button.deny { background: #3d1f22; border-color: #7a3036; }
+  input.note { flex: 1 1 140px; min-width: 0; font: inherit; font-size: 12px; padding: 4px 8px; border-radius: 4px;
+    border: 1px solid var(--line); background: var(--bg); color: var(--text); }
+  #login { display: none; padding: 24px 16px; gap: 8px; }
+  #login input { font: inherit; padding: 6px 8px; width: 320px; max-width: 100%; background: var(--panel); color: var(--text);
+    border: 1px solid var(--line); border-radius: 4px; }
+  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--dim); margin: 16px 0 8px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-left: 3px solid var(--c); border-radius: 6px;
+    padding: 8px 12px; margin-bottom: 8px; }
+  .row { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; }
+  .title { font-weight: 600; }
+  .meta { color: var(--dim); font-size: 12px; }
+  .status { color: var(--c); font-weight: 600; font-size: 12px; text-transform: uppercase; }
+  .right { margin-left: auto; }
+  .activity { margin-top: 4px; font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: var(--text); overflow-wrap: anywhere; }
+  .empty { color: var(--dim); padding: 24px 0; }
+  dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 8px; width: min(480px, calc(100vw - 32px)); }
+  dialog::backdrop { background: rgba(0, 0, 0, .6); }
+  dialog form { display: grid; gap: 8px; }
+  dialog label { display: grid; gap: 4px; font-size: 12px; color: var(--dim); }
+  dialog input, dialog select, dialog textarea { font: inherit; padding: 6px 8px; border-radius: 4px; border: 1px solid var(--line);
+    background: var(--bg); color: var(--text); }
+  #launchError { color: var(--failed); font-size: 12px; min-height: 1em; }
+  #term { display: none; position: fixed; inset: 0; z-index: 10; background: var(--bg); flex-direction: column; }
+  #term .bar { display: flex; gap: 12px; align-items: center; padding: 8px 16px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  #termBox { flex: 1; min-height: 0; padding: 4px 8px; }
+  .lane { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+  .st { font-size: 11px; padding: 1px 7px; border-radius: 3px; border: 1px solid var(--line); color: var(--dim); }
+  .st.ok { color: var(--done); border-color: #2f6b40; }
+  .st.cur { color: var(--needs); border-color: var(--needs); font-weight: 600; }
+  .st.ghost { border-style: dashed; opacity: .6; }
+  .msg { white-space: pre-wrap; max-height: 220px; overflow: auto; }
+  .question { margin-top: 8px; }
+  .question .opts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+  button.picked { background: #1d3b27; border-color: var(--done); }
+  textarea.note { flex-basis: 100%; resize: vertical; }
+  /* Session timeline (Gantt): a task table on the left, bars on a time axis on the right */
+  .card.click { cursor: pointer; }
+  .card.click:hover { border-color: var(--dim); }
+  #tl { display: none; position: fixed; inset: 0; z-index: 10; background: var(--bg); flex-direction: column; }
+  #tl .bar { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; padding: 8px 16px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  .legend { display: flex; gap: 12px; font-size: 12px; color: var(--dim); }
+  .legend i { display: inline-block; width: 14px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+  #tlBody { flex: 1; min-height: 0; overflow: auto; position: relative; overscroll-behavior: contain; }
+  body.overlay { overflow: hidden; } /* the dashboard under a full-screen panel must not scroll */
+  #tlGrid { position: relative; display: grid; }
+  .tl-cells { position: sticky; left: 0; z-index: 3; background: var(--panel); border-right: 1px solid var(--line); border-bottom: 1px solid #1a1f27;
+    display: grid; grid-template-columns: minmax(0, 1fr) 84px 58px 88px; align-items: center; height: 32px; font-size: 12px; cursor: pointer; }
+  .tl-cells > * { padding: 0 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tl-cells .n { color: var(--dim); text-align: right; font-variant-numeric: tabular-nums; }
+  .tl-cells.head { cursor: default; color: var(--dim); font-weight: 600; text-transform: uppercase; font-size: 11px; letter-spacing: .04em; position: sticky; top: 0; z-index: 5; }
+  .tl-cells.turn .task { font-weight: 600; }
+  .tl-cells.agent .task { color: var(--text); }
+  .tl-cells.agent .task b { color: #b392f0; font-weight: 600; }
+  .tl-cells.sel, .tl-track.sel { background: #1c2330; }
+  .tl-track { position: relative; height: 32px; border-bottom: 1px solid #1a1f27; }
+  .tl-track.head { position: sticky; top: 0; z-index: 4; background: var(--panel); }
+  .tl-bar { position: absolute; top: 7px; height: 18px; border-radius: 3px; cursor: pointer; min-width: 3px; overflow: hidden; z-index: 2; }
+  .tl-bar.turn { background: #2f6fd0; }
+  .tl-bar.agent { background: #7a5bc7; }
+  .tl-bar.live { box-shadow: 0 0 0 1px #fff inset; }
+  .tl-wait { position: absolute; top: 0; bottom: 0; background: var(--needs); }
+  .tl-grid { position: absolute; top: 0; bottom: 0; width: 1px; background: #1a1f27; z-index: 0; pointer-events: none; }
+  .tl-stage { position: absolute; top: 0; bottom: 0; background: rgba(76,154,255,.06); border-left: 1px solid rgba(76,154,255,.4); z-index: 0; pointer-events: none; }
+  .tl-stage.alt { background: rgba(76,154,255,.11); }
+  .tl-label { position: absolute; top: 9px; font-size: 11px; white-space: nowrap; pointer-events: none; }
+  .tl-label.stage { color: var(--running); font-weight: 600; }
+  .tl-label.time { color: var(--dim); }
+  .tl-label.mark { color: var(--done); }
+  .tl-mark { position: absolute; top: 0; bottom: 0; border-left: 2px dashed var(--done); z-index: 2; pointer-events: none; }
+  .tl-gap { position: absolute; top: 0; bottom: 0; z-index: 1; pointer-events: none;
+    background: repeating-linear-gradient(135deg, var(--bg) 0 5px, #1a1f27 5px 7px); }
+  #tlDetail { border-top: 1px solid var(--line); background: var(--panel); padding: 8px 16px; max-height: 40vh; overflow: auto; display: none; }
+  #tlDetail pre { white-space: pre-wrap; margin: 6px 0 0; font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  #tlDetail table { border-collapse: collapse; margin-top: 6px; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  #tlDetail td { padding: 0 12px 0 0; vertical-align: top; white-space: nowrap; }
+  #tlDetail td.l { white-space: normal; color: var(--dim); word-break: break-all; }
+  #historyDialog { width: min(760px, calc(100vw - 32px)); }
+  /* Tabs: the dashboard, and the reports scheduled jobs wrote (HARNESS_REPORTS on each machine) */
+  .tabs { display: flex; gap: 4px; }
+  .tabs button.on { background: #1c2330; border-color: var(--running); color: var(--text); }
+  body.jobs-tab main, body:not(.jobs-tab) #jobs { display: none; }
+  /* Scheduled jobs: days on the left, one tab per job on the right, the report under the tabs */
+  #jobs { padding: 12px 16px; display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 0 24px; }
+  @media (max-width: 800px) { #jobs { grid-template-columns: 1fr; } #jobDays { position: static; max-height: 30vh; } }
+  #jobDays { position: sticky; top: 60px; align-self: start; max-height: calc(100vh - 76px); overflow: auto; }
+  #jobDays .bar { display: flex; gap: 8px; align-items: center; margin: 8px 0; }
+  .day { display: flex; width: 100%; align-items: baseline; gap: 8px; margin-bottom: 4px; padding: 8px 10px; text-align: left;
+    background: var(--panel); border-left: 3px solid var(--done); }
+  .day.failed { border-left-color: var(--failed); }
+  .day.on { border-color: var(--running); background: #1c2330; }
+  .day .meta { margin-left: auto; }
+  .jobtabs { display: flex; flex-wrap: wrap; gap: 4px; border-bottom: 1px solid var(--line); margin: 8px 0 0; }
+  .jobtabs button { border-radius: 4px 4px 0 0; border-bottom: none; margin-bottom: -1px; padding: 6px 14px; }
+  .jobtabs button.on { background: var(--panel); border-color: var(--line); border-top: 2px solid var(--running); }
+  .jobtabs button.failed { color: var(--failed); }
+  .jobtabs button:disabled { opacity: .35; cursor: default; }
+  #jobRuns { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 0 0; }
+  #jobRuns:empty { display: none; }
+  #jobRuns button.on { border-color: var(--running); }
+  #report { background: var(--panel); border: 1px solid var(--line); border-top: none; border-radius: 0 0 6px 6px; padding: 4px 20px 16px;
+    overflow-wrap: anywhere; }
+  #report h1, #report h2, #report h3 { color: var(--text); text-transform: none; letter-spacing: 0; margin: 16px 0 6px; }
+  #report h1 { font-size: 17px; } #report h2 { font-size: 15px; } #report h3 { font-size: 13px; }
+  #report p, #report li { line-height: 1.55; } #report ul { padding-left: 20px; margin: 4px 0; }
+  #report code { font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--bg); padding: 0 3px; border-radius: 3px; }
+  #report pre { white-space: pre-wrap; font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--bg); padding: 8px; border-radius: 4px; }
+  #report a { color: var(--running); }
+  #historyList { max-height: 60vh; overflow: auto; display: grid; gap: 6px; }
+
+  /* Phone: one hand, thumbs. 16px inputs keep iOS from zooming in; long agent messages stay short. */
+  @media (pointer: coarse) {
+    body { font-size: 15px; }
+    header { padding: 8px 12px; }
+    main { padding: 8px 12px; }
+    button { font-size: 15px; padding: 10px 16px; min-height: 44px; }
+    .actions { gap: 8px; }
+    input.note, textarea.note, dialog input, dialog select, dialog textarea { font-size: 16px; padding: 10px; }
+    .msg { max-height: 160px; }
+    .card { padding: 12px; }
+    .st { font-size: 13px; padding: 3px 8px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Harness</h1>
+  <span class="tabs"><button id="tabDash" class="on">Dashboard</button><button id="tabJobs" title="Reports from scheduled jobs, with history">Scheduled jobs</button></span>
+  <span class="pill" id="counts"></span>
+  <span id="machines"></span>
+  <button id="newTask">New task</button>
+  <button id="historyBtn" title="Every session on the connected machines, last 14 days">History</button>
+  <span class="conn" id="conn">connecting…</span>
+</header>
+<dialog id="launchDialog">
+  <form id="launchForm">
+    <strong>New task</strong>
+    <label>Machine<select name="machine"></select></label>
+    <label>Repo <span class="meta" id="repoRoot"></span><input name="repo" list="repoList" autocomplete="off" placeholder="pick from the list, or leave empty for a plain session in the root"><datalist id="repoList"></datalist></label>
+    <label>Item (ADO/Jira id or a short name, becomes branch harness/&lt;item&gt;; empty: a generated name)<input name="item" placeholder="ADO-1234"></label>
+    <label>Permissions<select name="mode"><option value="">my default</option><option value="auto">auto</option><option value="ask">ask</option></select></label>
+    <label>Prompt (empty: /&lt;plugin&gt;:sdlc &lt;item&gt; in a repo, nothing in the root)<textarea name="prompt" rows="3"></textarea></label>
+    <label>Repeat (optional cron, hub time: minute hour day month weekday)<input name="cron" placeholder="0 2 * * *  = every night at 02:00"></label>
+    <div id="launchError"></div>
+    <div class="actions"><button class="allow">Launch</button><button type="button" id="launchCancel">Cancel</button></div>
+  </form>
+</dialog>
+<div id="term"><div class="bar"><strong id="termTitle"></strong><span class="meta" id="termMode"></span><button class="right" id="termClose" title="The agent keeps running">Hide terminal</button></div><div id="termBox"></div></div>
+<div id="tl"><div class="bar"><strong id="tlTitle"></strong><span class="meta" id="tlMeta"></span>
+  <span class="legend right"><span><i style="background:#2f6fd0"></i>Claude working</span><span><i style="background:var(--needs)"></i>waiting on you</span><span><i style="background:#7a5bc7"></i>sub-agent</span><span><i style="width:0;border-left:2px dashed var(--done);border-radius:0"></i>approved / PR</span><span><i style="background:repeating-linear-gradient(135deg, var(--bg) 0 3px, #2a313c 3px 5px)"></i>idle (folded)</span></span>
+  <label class="meta"><input type="checkbox" id="tlGaps" checked> fold idle gaps</label>
+  <button id="tlOut" title="Zoom out">−</button><button id="tlIn" title="Zoom in">+</button>
+  <button id="tlReload">Refresh</button><button id="tlClose">Close</button></div>
+  <div id="tlBody"><div id="tlGrid"></div></div><div id="tlDetail"></div></div>
+<dialog id="historyDialog"><strong>History</strong> <span class="meta">sessions on connected machines, last 14 days</span>
+  <div id="historyList" style="margin-top:8px"></div>
+  <div class="actions"><button id="historyClose">Close</button></div></dialog>
+<form id="login"><input id="token" type="password" placeholder="Harness token (from ~/.harness-token)" autocomplete="current-password"> <button>Connect</button></form>
+<main><section id="list"></section><section id="queue"></section></main>
+<div id="jobs"><nav id="jobDays"><div class="bar"><button id="jobsReload">Refresh</button><span class="meta" id="jobsMeta"></span></div><div id="dayList"></div></nav>
+  <section><div class="jobtabs" id="jobTabs"></div><div id="jobRuns"></div><div id="report"></div></section></div>
+<script>
+  const COLORS = { running: 'running', needs_input: 'needs', idle: 'idle', done: 'done', failed: 'failed', stale: 'stale' };
+  const LABELS = { needs_input: 'blocked on a dialog', running: 'running', idle: 'idle', stale: 'stale', failed: 'failed', done: 'done' };
+  const ORDER = ['needs_input', 'running', 'idle', 'stale', 'failed', 'done'];
+  const color = s => `var(--${COLORS[s] || 'idle'})`;
+
+  function ago(ms) {
+    const s = Math.max(0, Math.round(ms / 1000));
+    if (s < 60) return s + 's';
+    if (s < 3600) return Math.floor(s / 60) + 'm';
+    return Math.floor(s / 3600) + 'h ' + Math.floor((s % 3600) / 60) + 'm';
+  }
+
+  // Build DOM with textContent only: activity text comes from agents and is untrusted.
+  function el(tag, cls, text) {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text != null) e.textContent = text;
+    return e;
+  }
+
+  const STATUS_TEXT = { allow: 'approved', deny: 'denied', terminal: 'sent to terminal', expired: 'expired' };
+  const KIND_TEXT = { question: { allow: 'answered' }, reply: { allow: 'sent' }, grant: { allow: 'granted', deny: 'not granted' } };
+  const doneText = q => (KIND_TEXT[q.kind]?.[q.status] || STATUS_TEXT[q.status]) + (q.note ? ': ' + q.note : '');
+  const picks = {}; // question item id -> { question text: label | Set of labels }, kept across re-renders
+
+  function questionForm(q, actions) {
+    const qs = JSON.parse(q.input || '{}').questions || [];
+    const mine = picks[q.id] ||= {};
+    const box = el('div');
+    for (const x of qs) {
+      const wrap = el('div', 'question');
+      wrap.append(el('div', 'title', x.question));
+      const opts = el('div', 'opts');
+      for (const o of x.options || []) {
+        const sel = x.multiSelect ? mine[x.question]?.has?.(o.label) : mine[x.question] === o.label;
+        const b = el('button', sel ? 'picked' : '', o.label);
+        if (o.description) b.title = o.description;
+        b.onclick = () => {
+          if (x.multiSelect) { const s = mine[x.question] instanceof Set ? mine[x.question] : new Set(); s.has(o.label) ? s.delete(o.label) : s.add(o.label); mine[x.question] = s; }
+          else mine[x.question] = o.label;
+          refresh(true);
+        };
+        opts.append(b);
+      }
+      const other = el('input', 'note'); other.placeholder = 'or type your own answer';
+      other.value = typeof mine[x.question] === 'string' && !(x.options || []).some(o => o.label === mine[x.question]) ? mine[x.question] : '';
+      other.oninput = () => { mine[x.question] = other.value; };
+      opts.append(other);
+      wrap.append(opts);
+      box.append(wrap);
+    }
+    const submit = el('button', 'allow', 'Send answers');
+    submit.onclick = () => {
+      const answers = {};
+      for (const x of qs) { const v = mine[x.question]; answers[x.question] = v instanceof Set ? [...v].join(', ') : (v || ''); }
+      decide(q.id, 'allow', null, answers).then(() => delete picks[q.id]);
+    };
+    actions.append(submit);
+    return box;
+  }
+
+  function renderQueue(queue, sessions, now, launches) {
+    const box = document.getElementById('queue');
+    const pending = queue.filter(q => q.status === 'pending');
+    box.replaceChildren(el('h2', null, `Needs you (${pending.length})`));
+    if (!pending.length) box.append(el('div', 'empty', 'Nothing waiting.'));
+    const names = Object.fromEntries(sessions.map(s => [s.id, s.cwd ? s.cwd.split(/[\\/]/).filter(Boolean).pop() : s.id.slice(0, 8)]));
+    const work = Object.fromEntries(launches.map(l => [l.id, `${l.repo} · ${l.item}`]));
+    const WHY = { prompt: () => 'permission prompt', question: () => 'question', reply: q => q.why, grant: q => 'batch grant: ' + q.why };
+    for (const q of queue) {
+      const open = q.status === 'pending';
+      const title = work[q.launch_id] || names[q.session_id] || (q.session_id || '').slice(0, 8);
+      const card = el('div', 'card q' + (open ? '' : ' done'));
+      card.id = 'q' + q.id;
+      const row = el('div', 'row');
+      row.append(el('span', 'title', title), el('span', 'meta', q.machine),
+        el('span', 'meta right', open ? ago(now - q.created) + ' ago' : doneText(q)));
+      card.append(row, el('div', 'why', (WHY[q.kind] || (x => 'policy: ' + x.why))(q)));
+      card.append(el('div', 'activity' + (q.kind === 'reply' ? ' msg' : ''), q.summary));
+      if (open) {
+        const actions = el('div', 'actions');
+        const note = el(q.kind === 'reply' ? 'textarea' : 'input', 'note');
+        note.placeholder = q.kind === 'reply' ? 'your answer (sent as the next prompt)' : 'note for the agent (optional)';
+        const btn = (label, cls, status) => {
+          const b = el('button', cls, label);
+          b.onclick = () => decide(q.id, status, note.value);
+          return b;
+        };
+        if (q.kind === 'prompt' && !q.launch_id) actions.append(el('span', 'meta', 'Session started outside Harness: answer it in its terminal.'), btn('Dismiss', '', 'terminal'));
+        else if (q.kind === 'question') {
+          card.append(questionForm(q, actions));
+          actions.append(btn('Answer in terminal', '', 'terminal'));
+        }
+        else if (q.kind === 'reply') {
+          const send = el('button', 'allow', 'Send');
+          send.onclick = () => note.value.trim() && decide(q.id, 'allow', note.value);
+          actions.append(note, send, btn('Continue', '', 'allow'), btn('Dismiss', '', 'terminal'));
+        } else if (q.kind === 'grant') actions.append(btn('Grant', 'allow', 'allow'), btn('Keep asking', 'deny', 'deny'));
+        else actions.append(btn('Approve', 'allow', 'allow'), btn('Deny', 'deny', 'deny'), btn('Answer in terminal', '', 'terminal'), note);
+        if (q.launch_id) actions.append(attachBtn(q.launch_id, title));
+        card.append(actions);
+      } else if (q.answers) card.append(el('div', 'meta', Object.values(JSON.parse(q.answers)).join(' · ')));
+      box.append(card);
+    }
+  }
+
+  const LAUNCH_C = { starting: 'running', running: 'running', exited: 'done', stopped: 'idle', failed: 'failed' };
+  function attachBtn(id, title) {
+    const b = el('button', '', 'Open terminal');
+    b.onclick = () => attach(id, title);
+    return b;
+  }
+
+  // SPEC → DESIGN (full depth) → TEST-PLAN (when planned) → PLAN → one station per milestone → VERIFY.
+  // ponytail: a milestone's PR state shows on its own station instead of a separate PR station.
+  function renderLane(lane) {
+    const box = el('div', 'lane');
+    if (!lane?.stages) return box;
+    const st = [['SPEC', 'SPEC'], lane.depth === 'full' && ['DESIGN', 'DESIGN'], lane.testPlan && ['TEST', 'TEST-PLAN'], ['PLAN', 'PLAN']]
+      .filter(Boolean).map(([k, label]) => ({ label, status: lane.stages[k]?.status, ok: lane.stages[k]?.status === 'approved', file: lane.stages[k]?.file }));
+    for (const m of lane.milestones || []) st.push({ label: m.id, status: m.status, ok: m.status === 'pr_merged', title: m.title + (m.pr ? '\n' + m.pr : '') });
+    if (!lane.milestones?.length) st.push({ label: 'BUILD', ghost: true, title: 'One station per PLAN milestone (build → PR → merge) once the PLAN exists' });
+    if (lane.testPlan) st.push({ label: 'VERIFY', status: lane.stages.VERIFY?.status, ok: lane.stages.VERIFY?.status === 'approved' });
+    const cur = st.findIndex(s => !s.ok);
+    st.forEach((s, i) => {
+      const e = el('span', 'st' + (s.ok ? ' ok' : s.ghost ? ' ghost' : i === cur ? ' cur' : ''), s.label + (i === cur && s.status ? ': ' + s.status : ''));
+      e.title = [s.file, s.title, s.status || 'not started'].filter(Boolean).join('\n');
+      box.append(e);
+    });
+    return box;
+  }
+
+  // Jumps to the pending queue item a session (or launch) is waiting on.
+  function queueBtn(item) {
+    const b = el('button', 'allow', 'Go to queue item');
+    b.onclick = () => { const c = document.getElementById('q' + item.id); c?.scrollIntoView({ behavior: 'smooth', block: 'center' }); c?.animate([{ outlineColor: 'var(--needs)', outline: '2px solid' }, { outline: '2px solid transparent' }], 1200); };
+    return b;
+  }
+
+  // A launch card also carries its Claude session's live state, so that session isn't listed again below.
+  function renderLaunches(launches, sessions, queue, now, schedules) {
+    const box = el('div');
+    if (!launches.length) return box;
+    box.append(el('h2', null, `Launches (${launches.length})`));
+    for (const l of launches) {
+      const s = l.status === 'running' && sessions.find(x => x.launch_id === l.id); // sessions are newest first
+      const item = queue.find(q => q.status === 'pending' && q.launch_id === l.id);
+      const st = s ? (item ? 'needs_input' : s.status) : null;
+      const card = el('div', 'card');
+      card.style.setProperty('--c', st ? color(st) : `var(--${LAUNCH_C[l.status] || 'idle'})`);
+      const row = el('div', 'row');
+      row.append(el('span', 'title', `${l.repo} · ${l.item}`), el('span', 'meta', l.machine));
+      if (l.branch) row.append(el('span', 'meta', '⎇ ' + l.branch));
+      row.append(el('span', 'status right', st ? (item ? 'needs you' : LABELS[st] || st) : l.status));
+      const lane = l.lane ? JSON.parse(l.lane) : null, grants = JSON.parse(l.grants || '[]');
+      const sch = l.schedule_id && schedules.find(x => x.id === l.schedule_id);
+      const from = l.schedule_id ? ` · ⏰ ${sch ? `schedule ${sch.cron}` : 'scheduled (schedule removed)'}` : '';
+      card.append(row, el('div', 'row meta', `started ${ago(now - l.created)} ago${s ? ' · last ' + ago(now - s.updated) + ' ago' : ''}${l.mode ? ' · ' + l.mode : ''}${from}${lane?.title ? ' · ' + lane.title : ''}`));
+      card.append(renderLane(lane));
+      if (s?.activity) card.append(el('div', 'activity', s.activity));
+      const ls = sessions.find(x => x.launch_id === l.id); // also for ended launches
+      clickable(card, l.machine, ls?.transcript, `${l.repo} · ${l.item}`);
+      if (grants.length) card.append(el('div', 'meta', 'granted: ' + grants.map(g => `${g.rules.join(', ')} (${g.stage === 'TEST' ? 'TEST-PLAN' : g.stage})`).join('; ')));
+      if (l.error || (l.status === 'failed' && l.code != null)) card.append(el('div', 'activity', l.error || `exit code ${l.code}`));
+      const actions = el('div', 'actions');
+      if (item) actions.append(queueBtn(item));
+      actions.append(attachBtn(l.id, `${l.repo} · ${l.item}`));
+      if (l.status === 'running') {
+        const stop = el('button', 'deny', 'Stop');
+        stop.onclick = () => { if (confirm(`Stop ${l.repo} ${l.item}?`)) api(`/api/launch/${l.id}/kill`, { method: 'POST' }); };
+        actions.append(stop);
+      }
+      card.append(actions);
+      box.append(card);
+    }
+    return box;
+  }
+
+  function renderSchedules(schedules, now) {
+    const box = el('div');
+    if (!schedules.length) return box;
+    box.append(el('h2', null, `Schedules (${schedules.length})`));
+    for (const s of schedules) {
+      const card = el('div', 'card');
+      card.style.setProperty('--c', s.last_error ? 'var(--failed)' : 'var(--idle)');
+      const row = el('div', 'row');
+      row.append(el('span', 'title', `${s.repo} · ${s.item}`), el('span', 'meta', s.cron), el('span', 'meta', s.machine || 'default machine'));
+      card.append(row, el('div', 'meta', (s.last_run ? `last run ${ago(now - s.last_run)} ago` : 'not run yet') + (s.last_error ? ': ' + s.last_error : '') + (s.mode ? ' · ' + s.mode : '')));
+      if (s.prompt) card.append(el('div', 'activity', s.prompt));
+      const actions = el('div', 'actions');
+      const run = el('button', '', 'Run now');
+      run.onclick = () => api(`/api/schedules/${s.id}/run`, { method: 'POST' }).then(refresh);
+      const rm = el('button', 'deny', 'Remove');
+      rm.onclick = () => { if (confirm(`Remove schedule ${s.repo} ${s.item} (${s.cron})?`)) api(`/api/schedules/${s.id}`, { method: 'DELETE' }).then(refresh); };
+      actions.append(run, rm);
+      card.append(actions);
+      box.append(card);
+    }
+    return box;
+  }
+
+  let lastMachines = [], lastDefault = null;
+  function render({ machines, sessions, queue, launches, schedules, defaultMachine, now }) {
+    lastMachines = machines;
+    lastDefault = defaultMachine;
+    renderQueue(queue || [], sessions, now, launches || []);
+    const by = {};
+    for (const s of sessions) (by[s.status] ||= []).push(s);
+    const shown = (launches || []).filter(l => l.status === 'running' || l.status === 'starting' || now - l.updated < 3_600_000);
+    const own = new Set(shown.map(l => l.id));
+    const rest = {}; // sessions not already on a launch card
+    for (const s of sessions) if (!own.has(s.launch_id)) (rest[s.status] ||= []).push(s);
+
+    const counts = document.getElementById('counts');
+    counts.replaceChildren();
+    for (const st of ['running', 'idle']) {
+      const b = el('b', null, String((by[st] || []).length));
+      counts.append(b, ' ' + LABELS[st] + '  ');
+    }
+    counts.append(el('b', null, String((queue || []).filter(q => q.status === 'pending').length)), ' needs you');
+
+    const m = document.getElementById('machines');
+    m.replaceChildren(...machines.map(x => {
+      const p = el('span', 'pill');
+      const d = el('span', 'dot'); d.style.background = x.online ? 'var(--done)' : 'var(--failed)';
+      p.append(d, x.name);
+      p.title = x.online ? 'online' : 'offline, last seen ' + ago(now - x.last_seen) + ' ago';
+      return p;
+    }));
+
+    const list = document.getElementById('list');
+    list.replaceChildren(renderSchedules(schedules || [], now), renderLaunches(shown, sessions, queue || [], now, schedules || []));
+    if (!sessions.length && !shown.length) list.append(el('div', 'empty', 'No sessions yet. Start Claude Code on a machine with the runner and hooks installed.'));
+    if (Object.keys(rest).length && shown.length) list.append(el('h2', null, 'Your sessions'));
+    for (const st of ORDER) {
+      const group = rest[st];
+      if (!group) continue;
+      list.append(el('h2', null, `${LABELS[st]} (${group.length})`));
+      for (const s of group) {
+        const card = el('div', 'card');
+        card.style.setProperty('--c', color(s.status));
+        const row = el('div', 'row');
+        const project = s.cwd ? s.cwd.split(/[\\/]/).filter(Boolean).pop() : s.id.slice(0, 8);
+        row.append(el('span', 'title', project));
+        if (s.branch) row.append(el('span', 'meta', '⎇ ' + s.branch));
+        row.append(el('span', 'meta', s.machine));
+        row.append(el('span', 'status right', LABELS[s.status] || s.status));
+        const meta = el('div', 'row meta');
+        meta.append(el('span', null, 'up ' + ago(now - s.started)), el('span', null, 'last ' + ago(now - s.updated) + ' ago'));
+        if (s.tool) meta.append(el('span', null, 'tool: ' + s.tool));
+        meta.title = s.cwd + '\n' + s.id;
+        card.append(row, meta);
+        if (s.activity) card.append(el('div', 'activity', s.activity));
+        clickable(card, s.machine, s.transcript, project);
+        const a = el('div', 'actions');
+        const item = (queue || []).find(q => q.status === 'pending' && q.session_id === s.id);
+        if (item) a.append(queueBtn(item)); // the session waits on a queue item: jump to it
+        else if (s.status === 'needs_input' && !s.launch_id) a.append(el('span', 'meta', 'Answer it in that terminal.'));
+        if (s.launch_id && s.status !== 'done') a.append(attachBtn(s.launch_id, project));
+        if (a.childNodes.length) card.append(a);
+        list.append(card);
+      }
+    }
+  }
+
+  let token = '';
+  try { token = localStorage.getItem('harness-token') || ''; } catch {}
+  const api = (path, opts = {}) => fetch(path, { ...opts, headers: { ...opts.headers, authorization: 'Bearer ' + token } });
+
+  async function decide(id, status, note, answers) {
+    const r = await api(`/api/queue/${id}/decide`, { method: 'POST', body: JSON.stringify({ status, note, answers }) });
+    if (r.status === 401) return showLogin();
+    if (r.status === 400) alert((await r.json().catch(() => ({}))).error || 'could not decide');
+    refresh();
+  }
+
+  let loading = false;
+  async function refresh(force) {
+    // Don't rebuild the queue while a note is being typed; the next event catches up.
+    if (loading || (!force && document.activeElement?.classList.contains('note'))) return;
+    loading = true;
+    try {
+      const r = await api('/api/snapshot');
+      if (r.status === 401) return showLogin();
+      render(await r.json());
+    } finally { loading = false; }
+  }
+
+  const conn = document.getElementById('conn');
+  let es;
+  function connect() {
+    es?.close();
+    es = new EventSource('/stream?token=' + encodeURIComponent(token));
+    es.onopen = () => { conn.textContent = 'live'; };
+    es.onerror = () => { conn.textContent = 'reconnecting…'; refresh().catch(() => {}); };
+    es.onmessage = () => refresh().catch(() => {});
+  }
+
+  const login = document.getElementById('login');
+  function showLogin() { es?.close(); conn.textContent = 'locked'; login.style.display = 'flex'; }
+  login.onsubmit = ev => {
+    ev.preventDefault();
+    token = document.getElementById('token').value.trim();
+    try { localStorage.setItem('harness-token', token); } catch {}
+    login.style.display = 'none';
+    connect();
+  };
+
+  // --- New task ---
+  const dlg = document.getElementById('launchDialog'), form = document.getElementById('launchForm');
+  // The repo list comes from the chosen machine's runner (its HARNESS_REPOS, e.g. C:\projects on the PC).
+  async function loadRepos() {
+    const machine = form.elements.machine.value, root = document.getElementById('repoRoot'), list = document.getElementById('repoList');
+    list.replaceChildren();
+    root.textContent = 'loading…';
+    const r = await api('/api/repos?machine=' + encodeURIComponent(machine)).catch(() => null);
+    const j = r && await r.json().catch(() => ({}));
+    if (machine !== form.elements.machine.value) return; // changed again meanwhile
+    if (!r?.ok) { root.textContent = j?.error || 'could not list repos'; return; }
+    root.textContent = `in ${j.roots.join(', ')}: ${j.repos.length} repos`;
+    list.replaceChildren(...j.repos.map(x => Object.assign(el('option'), { value: x })));
+  }
+  document.getElementById('newTask').onclick = () => {
+    const sel = form.elements.machine;
+    sel.replaceChildren(...lastMachines.filter(m => m.connected).map(m => el('option', null, m.name)));
+    if (lastDefault) sel.value = lastDefault;
+    document.getElementById('launchError').textContent = '';
+    dlg.showModal();
+    loadRepos();
+  };
+  form.elements.machine.onchange = () => { form.elements.repo.value = ''; loadRepos(); };
+  document.getElementById('launchCancel').onclick = () => dlg.close();
+  form.onsubmit = async ev => {
+    ev.preventDefault();
+    const body = Object.fromEntries(new FormData(form));
+    for (const k of Object.keys(body)) if (!body[k]) delete body[k];
+    const r = await api(body.cron ? '/api/schedules' : '/api/launch', { method: 'POST', body: JSON.stringify(body) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) { document.getElementById('launchError').textContent = j.error || 'launch failed'; return; }
+    dlg.close();
+    form.reset();
+    refresh();
+  };
+
+  // --- Terminal ---
+  // Phones watch only: no typing, and no resizing the agent's terminal to a phone screen.
+  const readOnly = matchMedia('(pointer: coarse)').matches;
+  let closeTerm = null;
+  function attach(id, title) {
+    closeTerm?.();
+    const box = document.getElementById('term');
+    box.style.display = 'flex';
+    document.body.classList.add('overlay');
+    document.getElementById('termTitle').textContent = title;
+    document.getElementById('termMode').textContent = readOnly ? 'read-only' : 'live: typing goes to the agent';
+    const term = new Terminal({ fontSize: 12, cursorBlink: true, disableStdin: readOnly, scrollback: 5000,
+      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', theme: { background: '#0e1014' } });
+    const fit = new FitAddon.FitAddon();
+    term.loadAddon(fit);
+    term.open(document.getElementById('termBox'));
+    fit.fit();
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    const ws = new WebSocket(`${proto}://${location.host}/term?id=${encodeURIComponent(id)}&token=${encodeURIComponent(token)}${readOnly ? '&ro=1' : ''}`);
+    const sendSize = () => !readOnly && ws.readyState === 1 && ws.send(JSON.stringify({ t: 'resize', cols: term.cols, rows: term.rows }));
+    ws.onopen = sendSize; // a resize also makes Claude redraw its screen
+    ws.onmessage = ev => term.write(ev.data);
+    ws.onclose = ev => term.write(`\r\n\x1b[2m[disconnected${ev.reason ? ': ' + ev.reason : ''}]\x1b[0m\r\n`);
+    if (!readOnly) term.onData(data => ws.readyState === 1 && ws.send(JSON.stringify({ t: 'input', data })));
+    const onResize = () => { fit.fit(); sendSize(); };
+    addEventListener('resize', onResize);
+    term.focus();
+    closeTerm = () => {
+      ws.onclose = null; ws.close(); term.dispose(); removeEventListener('resize', onResize);
+      box.style.display = 'none'; closeTerm = null;
+      document.body.classList.remove('overlay');
+    };
+  }
+  document.getElementById('termClose').onclick = () => closeTerm?.();
+
+  // --- Session timeline (Gantt): the main agent's turns, every sub-agent, stages, approvals, waits on me ---
+  const tlState = { data: null, zoom: 1, open: null, timer: null };
+  const hhmm = t => new Date(t).toTimeString().slice(0, 5);
+  const dur = ms => ago(ms);
+  function openTimeline(machine, file, title) {
+    if (!machine || !file) return alert('No transcript known for this session yet.');
+    tlState.open = { machine, file };
+    tlState.zoom = 1;
+    document.getElementById('tl').style.display = 'flex';
+    document.body.classList.add('overlay');
+    document.getElementById('tlTitle').textContent = title || 'Session';
+    document.getElementById('tlMeta').textContent = 'loading…';
+    document.getElementById('tlDetail').style.display = 'none';
+    loadTimeline();
+    clearInterval(tlState.timer);
+    tlState.timer = setInterval(() => { if (tlState.data?.session && tlState.data.session.status !== 'done') loadTimeline(); }, 10_000);
+  }
+  async function loadTimeline() {
+    const { machine, file } = tlState.open;
+    const r = await api(`/api/timeline?machine=${encodeURIComponent(machine)}&file=${encodeURIComponent(file)}`);
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) { document.getElementById('tlMeta').textContent = j.error || 'could not load'; return; }
+    tlState.data = j;
+    drawTimeline();
+  }
+  // Time -> x with idle gaps (nothing running for 5+ min) folded to a fixed 90px.
+  function scale(d, width) {
+    const spans = [...d.turns.map(t => [t.start, t.end]), ...d.agents.map(a => [a.start, a.end]), ...d.waits.map(w => [w.start, w.end])]
+      .filter(s => s[0]).sort((a, b) => a[0] - b[0]);
+    const GAP = 5 * 60_000, GAP_PX = 90, fold = document.getElementById('tlGaps').checked;
+    const segs = [];
+    for (const [a, b] of spans) {
+      const last = segs.at(-1);
+      if (last && a <= last[1] + (fold ? GAP : Infinity)) last[1] = Math.max(last[1], b);
+      else segs.push([a, Math.max(b, a + 1000)]);
+    }
+    if (!segs.length) segs.push([d.start || Date.now(), (d.end || Date.now()) + 1000]);
+    const active = segs.reduce((s, [a, b]) => s + b - a, 0);
+    const k = Math.max(width - (segs.length - 1) * GAP_PX, 200) / active * tlState.zoom;
+    const offs = []; let x = 0;
+    for (const [a, b] of segs) { offs.push(x); x += (b - a) * k + GAP_PX; }
+    const total = x - GAP_PX;
+    const at = t => {
+      for (let i = 0; i < segs.length; i++) {
+        if (t <= segs[i][1] || i === segs.length - 1) return offs[i] + Math.max(0, Math.min(t, segs[i][1]) - segs[i][0]) * k;
+        if (t < segs[i + 1][0]) return offs[i] + (segs[i][1] - segs[i][0]) * k + GAP_PX / 2; // inside a folded gap
+      }
+      return 0;
+    };
+    const gaps = segs.slice(1).map((s, i) => ({ x: offs[i] + (segs[i][1] - segs[i][0]) * k, ms: s[0] - segs[i][1] }));
+    return { at, total, segs, offs, k, gaps, GAP_PX };
+  }
+  // Detail pane: what the row did — prompt and reply, or the sub-agent's task and result, plus its tool calls.
+  function detail(title, text, tools) {
+    const box = document.getElementById('tlDetail');
+    box.style.display = 'block';
+    box.replaceChildren(el('div', 'title', title), el('pre', null, text || ''));
+    if (tools?.length) {
+      box.append(el('div', 'meta', `${tools.length} tool calls`));
+      const t = el('table');
+      for (const x of tools) {
+        const tr = el('tr');
+        tr.append(el('td', null, new Date(x.t).toTimeString().slice(0, 8)), el('td', null, x.name + (x.error ? ' ✗' : '')),
+          el('td', null, x.end ? dur(x.end - x.t) : ''), el('td', 'l', x.label));
+        t.append(tr);
+      }
+      box.append(t);
+    }
+  }
+  const TABLE_W = 470;
+  const toolSummary = tools => Object.entries(tools.reduce((m, x) => (m[x.name] = (m[x.name] || 0) + 1, m), {}))
+    .sort((a, b) => b[1] - a[1]).slice(0, 4).map(([n, c]) => `${n} ×${c}`).join(', ');
+  function drawTimeline() {
+    const d = tlState.data, grid = document.getElementById('tlGrid');
+    const sc = scale(d, Math.max(600, document.getElementById('tlBody').clientWidth - TABLE_W - 40));
+    const W = Math.ceil(sc.total) + 160; // room for the last mark's label
+    const s = d.session, live = s && !['done', 'failed'].includes(s.status);
+    document.getElementById('tlMeta').textContent = [d.machine, s ? (LABELS[s.status] || s.status) : 'not tracked by Harness',
+      `${d.turns.length} tasks`, `${d.agents.length} sub-agents`, d.start ? `${hhmm(d.start)}–${hhmm(d.end)}` : ''].filter(Boolean).join(' · ');
+    grid.replaceChildren();
+    grid.style.gridTemplateColumns = `${TABLE_W}px ${W}px`;
+    const stageAt = (a, b) => { // the stage that ran during [a, b]: one starting inside, else the one before
+      const inside = d.stages.find(x => x.start >= a && x.start <= b);
+      return (inside || [...d.stages].reverse().find(x => x.start < a))?.label || '';
+    };
+    const cells = (cls, values, onclick) => {
+      const c = el('div', 'tl-cells ' + cls);
+      values.forEach((v, i) => { const e = el('div', i === 0 ? 'task' : 'n', ''); if (v instanceof Node) e.append(v); else e.textContent = v; if (i === 0) e.title = c.title = typeof v === 'string' ? v : v.textContent; c.append(e); });
+      if (onclick) c.onclick = onclick;
+      return c;
+    };
+    const rows = []; // [cells, track] pairs, so a click can highlight its row
+    const addRow = (c, tr, onclick) => {
+      const pick = () => { for (const [a, b] of rows) a.classList.remove('sel'), b.classList.remove('sel'); c.classList.add('sel'); tr.classList.add('sel'); onclick(); };
+      c.onclick = pick;
+      tr.onclick = pick;
+      rows.push([c, tr]);
+      grid.append(c, tr);
+    };
+    const bar = (tr, a, b, cls, title) => {
+      const e = el('div', 'tl-bar ' + cls);
+      const x = sc.at(a), w = Math.max(3, sc.at(b) - x);
+      e.style.left = x + 'px';
+      e.style.width = w + 'px';
+      e.title = title;
+      tr.append(e);
+      return e;
+    };
+
+    // Header: stage names, then the time axis.
+    let headTop = 0;
+    const head = (label, fill) => {
+      const tr = el('div', 'tl-track head'), c = cells('head', [label, '', '', '']);
+      c.style.top = tr.style.top = headTop + 'px'; // stacked sticky rows
+      headTop += 32;
+      fill(tr);
+      grid.append(c, tr);
+    };
+    head('Stages & approvals', tr => {
+      d.stages.forEach(st => { const e = el('span', 'tl-label stage', st.label); e.style.left = sc.at(st.start) + 4 + 'px'; tr.append(e); });
+      for (const m of d.marks) { const e = el('span', 'tl-label mark', m.label); e.style.left = sc.at(m.t) + 6 + 'px'; tr.append(e); }
+      if (!d.stages.length) tr.append(Object.assign(el('span', 'tl-label time', 'no SDLC stages in this session'), { style: 'left:8px' }));
+    });
+    const ticks = [];
+    head('Task · stage · start · duration', tr => {
+      for (const [a, b] of sc.segs) {
+        const step = [60e3, 120e3, 300e3, 600e3, 900e3, 1800e3, 3600e3, 7200e3].find(st => st * sc.k >= 90) || 14400e3;
+        for (let t = Math.ceil(a / step) * step; t <= b; t += step) {
+          if (sc.gaps.some(g => sc.at(t) > g.x - 40 && sc.at(t) < g.x + sc.GAP_PX)) continue; // keep clear of gap labels
+          ticks.push(sc.at(t));
+          const e = el('span', 'tl-label time', hhmm(t));
+          e.style.left = sc.at(t) + 3 + 'px';
+          tr.append(e);
+        }
+      }
+      for (const g of sc.gaps) { const e = el('span', 'tl-label time', `${dur(g.ms)} idle`); e.style.left = g.x + 6 + 'px'; tr.append(e); }
+    });
+    // Head cells: real column titles.
+    const hc = grid.children[2];
+    hc.replaceChildren(el('div', 'task', 'Task'), el('div', 'n', 'Stage'), el('div', 'n', 'Start'), el('div', 'n', 'Duration'));
+
+    // One row per task (a prompt of mine), its sub-agents right under it.
+    const topAgents = d.agents.filter(a => a.parent === 'main' || !d.agents.some(p => p.id === a.parent));
+    const kids = id => d.agents.filter(a => a.parent === id);
+    d.turns.forEach((t, i) => {
+      const next = d.turns[i + 1]?.start ?? Infinity;
+      const end = i === d.turns.length - 1 && live && s.status === 'running' ? Date.now() : t.end;
+      const waits = d.waits.filter(w => w.start >= t.start && w.start < next);
+      const waited = waits.reduce((n, w) => n + Math.min(w.end, end) - w.start, 0);
+      const tools = d.main.tools.filter(x => x.t >= t.start && x.t < next);
+      const tr = el('div', 'tl-track');
+      const b = bar(tr, t.start, end, 'turn' + (end === Date.now() ? ' live' : ''),
+        `#${i + 1} ${t.prompt.slice(0, 300)}\n${hhmm(t.start)} · ${dur(end - t.start)}${waited ? ` (waiting on you ${dur(waited)})` : ''}\n${toolSummary(tools)}`);
+      for (const w of waits) { // waiting segments inside the task's bar
+        const seg = el('div', 'tl-wait');
+        seg.style.left = sc.at(w.start) - sc.at(t.start) + 'px';
+        seg.style.width = Math.max(2, sc.at(Math.min(w.end, end)) - sc.at(w.start)) + 'px';
+        seg.title = `waiting on you ${dur(w.end - w.start)}: ${w.label}\n${w.summary}`;
+        b.append(seg);
+      }
+      const name = el('span', null, `#${i + 1}  ${t.prompt.replace(/\s+/g, ' ')}`);
+      addRow(cells('turn', [name, stageAt(t.start, end), hhmm(t.start), dur(end - t.start)]), tr,
+        () => detail(`Task #${i + 1} · ${hhmm(t.start)} · ${dur(end - t.start)}${waited ? ` · waited on you ${dur(waited)}` : ''}`,
+          `› ${t.prompt}\n\n${t.reply || '(no reply yet)'}${waits.length ? '\n\nWaited on you:\n' + waits.map(w => `  ${hhmm(w.start)} ${dur(w.end - w.start)} · ${w.label} → ${w.status}`).join('\n') : ''}`, tools));
+      const addAgent = (a, depth) => {
+        const at = el('div', 'tl-track');
+        bar(at, a.start, a.running ? Date.now() : a.end, 'agent' + (a.running ? ' live' : ''), `${a.type}\n${a.description}\n${dur(a.end - a.start)} · ${toolSummary(a.tools)}`);
+        const label = el('span');
+        label.style.paddingLeft = depth * 14 + 'px';
+        label.append('↳ ', el('b', null, a.type), ' ' + a.description);
+        addRow(cells('agent', [label, stageAt(a.start, a.end), hhmm(a.start), dur(a.end - a.start)]), at,
+          () => detail(`${a.type} · ${a.description} · ${hhmm(a.start)} · ${dur(a.end - a.start)}`, a.last || '(no message)', a.tools));
+        kids(a.id).forEach(k => addAgent(k, depth + 1));
+      };
+      topAgents.filter(a => a.start >= t.start && a.start < next).forEach(a => addAgent(a, 1));
+    });
+
+    // Behind the bars: stage bands and grid lines; on top: idle gaps and approval marks.
+    const over = (cls, x, w) => {
+      const e = el('div', cls);
+      e.style.left = TABLE_W + x + 'px';
+      if (w != null) e.style.width = w + 'px';
+      grid.append(e);
+    };
+    d.stages.forEach((st, i) => over('tl-stage' + (i % 2 ? ' alt' : ''), sc.at(st.start), Math.max(2, sc.at(d.stages[i + 1]?.start || d.end) - sc.at(st.start))));
+    for (const x of ticks) over('tl-grid', x);
+    if (document.getElementById('tlGaps').checked) for (const g of sc.gaps) over('tl-gap', g.x, sc.GAP_PX);
+    for (const m of d.marks) over('tl-mark', sc.at(m.t));
+  }
+  document.getElementById('tlClose').onclick = () => { document.getElementById('tl').style.display = 'none'; document.body.classList.remove('overlay'); clearInterval(tlState.timer); tlState.data = null; };
+  document.getElementById('tlReload').onclick = () => loadTimeline();
+  document.getElementById('tlIn').onclick = () => { tlState.zoom *= 1.6; drawTimeline(); };
+  document.getElementById('tlOut').onclick = () => { tlState.zoom = Math.max(0.2, tlState.zoom / 1.6); drawTimeline(); };
+  document.getElementById('tlGaps').onchange = () => drawTimeline();
+  addEventListener('resize', () => tlState.data && drawTimeline());
+  const clickable = (card, machine, file, title) => {
+    if (!file) return;
+    card.classList.add('click');
+    card.title = 'Open the session timeline';
+    card.onclick = e => { if (!e.target.closest('button, input, textarea, select, a')) openTimeline(machine, file, title); };
+  };
+
+  const historyDlg = document.getElementById('historyDialog');
+  document.getElementById('historyClose').onclick = () => historyDlg.close();
+  document.getElementById('historyBtn').onclick = async () => {
+    const list = document.getElementById('historyList');
+    list.replaceChildren(el('div', 'meta', 'loading…'));
+    historyDlg.showModal();
+    const r = await api('/api/history');
+    const items = await r.json().catch(() => []);
+    list.replaceChildren(...(items.length ? [] : [el('div', 'meta', 'No machines connected.')]));
+    for (const h of items) {
+      if (h.error) { list.append(el('div', 'meta', `${h.machine}: ${h.error}`)); continue; }
+      const card = el('div', 'card click');
+      const row = el('div', 'row');
+      const project = (h.cwd || '').split(/[\\/]/).filter(Boolean).pop() || '?';
+      row.append(el('span', 'title', project), el('span', 'meta', h.machine), el('span', 'meta right', ago(Date.now() - h.mtime) + ' ago'));
+      card.append(row, el('div', 'activity', h.title || h.session_id));
+      card.onclick = () => { historyDlg.close(); openTimeline(h.machine, h.file, `${project} · ${h.title || h.session_id}`); };
+      list.append(card);
+    }
+  };
+
+  // --- Scheduled jobs: pick a day on the left, a job's tab on top; a job that ran twice that day gets a chip per run ---
+  const jobs = { runs: [], day: null, job: null, open: null };
+  function setTab(name) {
+    document.body.classList.toggle('jobs-tab', name === 'jobs');
+    document.getElementById('tabDash').classList.toggle('on', name !== 'jobs');
+    document.getElementById('tabJobs').classList.toggle('on', name === 'jobs');
+    try { localStorage.setItem('harness-tab', name); } catch {}
+    if (name === 'jobs') loadJobs();
+  }
+  document.getElementById('tabDash').onclick = () => setTab('dash');
+  document.getElementById('tabJobs').onclick = () => setTab('jobs');
+  document.getElementById('jobsReload').onclick = () => loadJobs();
+  async function loadJobs() {
+    document.getElementById('jobsMeta').textContent = 'loading…';
+    const r = await api('/api/reports');
+    if (r.status === 401) return showLogin();
+    jobs.runs = await r.json().catch(() => []);
+    drawJobs();
+  }
+  const runKey = x => x.machine + '|' + x.file;
+  function drawJobs() {
+    const runs = jobs.runs.filter(x => x.job), days = [...new Set(runs.map(x => x.date))].sort().reverse();
+    // Tabs in the order the jobs run during a day.
+    const first = {};
+    for (const x of runs) if (!(x.job in first) || x.time < first[x.job]) first[x.job] = x.time;
+    const names = Object.keys(first).sort((a, b) => first[a].localeCompare(first[b]) || a.localeCompare(b));
+    if (!days.includes(jobs.day)) jobs.day = days[0] || null;
+    const today = runs.filter(x => x.date === jobs.day);
+    if (!today.some(x => x.job === jobs.job)) jobs.job = names.find(n => today.some(x => x.job === n)) || null;
+    const mine = today.filter(x => x.job === jobs.job).sort((a, b) => b.time.localeCompare(a.time));
+    if (!mine.some(x => runKey(x) === jobs.open)) jobs.open = mine[0] ? runKey(mine[0]) : null;
+
+    const down = jobs.runs.filter(x => x.unreachable);
+    document.getElementById('jobsMeta').textContent = `${days.length} days`;
+    const list = document.getElementById('dayList');
+    list.replaceChildren(...down.map(x => el('div', 'meta', `${x.machine}: ${x.unreachable}`)));
+    for (const d of days) {
+      const of = runs.filter(x => x.date === d), bad = of.some(x => x.error);
+      const b = el('button', 'day' + (bad ? ' failed' : '') + (d === jobs.day ? ' on' : ''));
+      b.append(el('span', null, new Date(d + 'T12:00').toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })),
+        el('span', 'meta', (n => `${n} job${n === 1 ? '' : 's'}`)(new Set(of.map(x => x.job)).size)));
+      b.title = d + (bad ? ' · a run failed' : '');
+      b.onclick = () => { jobs.day = d; drawJobs(); };
+      list.append(b);
+    }
+
+    const tabs = document.getElementById('jobTabs');
+    tabs.replaceChildren(...names.map(n => {
+      const of = today.filter(x => x.job === n);
+      const b = el('button', (n === jobs.job ? 'on' : '') + (of.some(x => x.error) ? ' failed' : ''), n);
+      b.disabled = !of.length;
+      b.title = of.length ? of.map(x => `${x.time} · ${x.machine}`).join('\n') : 'did not run this day';
+      b.onclick = () => { jobs.job = n; jobs.open = null; drawJobs(); };
+      return b;
+    }));
+    const chips = document.getElementById('jobRuns');
+    chips.replaceChildren(...(mine.length > 1 ? mine.map(x => {
+      const b = el('button', runKey(x) === jobs.open ? 'on' : '', `${x.time} · ${x.machine}${x.error ? ' · failed' : ''}`);
+      b.onclick = () => { jobs.open = runKey(x); drawJobs(); };
+      return b;
+    }) : []));
+    const box = document.getElementById('report');
+    const pick = mine.find(x => runKey(x) === jobs.open);
+    if (!pick) delete box.dataset.run, box.replaceChildren(el('div', 'empty', runs.length ? 'No report for this job on this day.' : 'No reports yet. Jobs write them to ~/qa-ai-reports/<date>/HHMM-<job>.md.'));
+    else if (box.dataset.run !== jobs.open) openReport(pick);
+  }
+  async function openReport(x) {
+    const box = document.getElementById('report');
+    box.dataset.run = runKey(x);
+    box.replaceChildren(el('div', 'meta', 'loading…'));
+    const r = await api(`/api/report?machine=${encodeURIComponent(x.machine)}&file=${encodeURIComponent(x.file)}`);
+    const j = await r.json().catch(() => ({}));
+    if (box.dataset.run !== runKey(x)) return; // another run was picked meanwhile
+    box.replaceChildren(el('div', 'meta', `${x.job} · ${x.date} ${x.time} · ${x.machine} · ${x.file}`));
+    if (!r.ok) return box.append(el('div', 'activity', j.error || 'could not load'));
+    if (j.error) box.append(el('div', 'why', j.error));
+    // A report can carry a short summary, then `## Full report`: the summary shows, the full part on request.
+    const [short, full] = (j.text || '(empty report)').split(/^## Full report[ \t]*$/m);
+    box.append(markdown(short));
+    if (full != null) {
+      const body = markdown(full);
+      body.hidden = true;
+      const more = el('button', '', 'Show full report');
+      more.onclick = () => { body.hidden = !body.hidden; more.textContent = body.hidden ? 'Show full report' : 'Hide full report'; };
+      const bar = el('div', 'actions');
+      bar.append(more);
+      box.append(bar, body);
+    }
+
+  }
+  // Report markdown -> DOM, textContent only: reports quote Slack and PRs, so they are untrusted.
+  // ponytail: headings, nested lists, paragraphs, code fences, **bold**, `code`, links; tables show as text.
+  function markdown(src) {
+    const root = el('div');
+    let ul = null, para = null, fence = null, lists = []; // lists: [indent, ul] from the outermost in
+    const inline = (parent, text) => {
+      for (const part of text.split(/(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\(https?:[^)\s]+\)|https?:\/\/[^\s)>]+)/g)) {
+        if (!part) continue;
+        const link = part.match(/^\[([^\]]+)\]\((https?:[^)\s]+)\)$/) || (/^https?:/.test(part) && [, part, part]);
+        if (link) { const a = el('a', null, link[1]); a.href = link[2]; a.target = '_blank'; a.rel = 'noopener'; parent.append(a); }
+        else if (part.startsWith('**') && part.endsWith('**') && part.length > 4) parent.append(el('b', null, part.slice(2, -2)));
+        else if (part.startsWith('`') && part.endsWith('`') && part.length > 2) parent.append(el('code', null, part.slice(1, -1)));
+        else parent.append(part);
+      }
+    };
+    for (const line of src.split('\n')) {
+      if (fence) { if (/^```/.test(line)) fence = null; else fence.textContent += line + '\n'; continue; }
+      if (/^```/.test(line)) { ul = para = null; lists = []; fence = root.appendChild(el('pre')); continue; }
+      const h = line.match(/^(#{1,3})\s+(.*)/), li = line.match(/^(\s*)(?:[-*]|\d+\.)\s+(.*)/);
+      if (h) { ul = para = null; lists = []; const e = root.appendChild(el('h' + h[1].length)); inline(e, h[2]); }
+      else if (li) {
+        para = null;
+        const ind = li[1].replace(/\t/g, '    ').length;
+        while (lists.length && lists.at(-1)[0] > ind) lists.pop();
+        if (!lists.length || lists.at(-1)[0] < ind) { // a deeper list goes inside the last item
+          const host = lists.length ? lists.at(-1)[1].lastChild || lists.at(-1)[1] : root;
+          lists.push([ind, host.appendChild(el('ul'))]);
+        }
+        ul = lists.at(-1)[1];
+        inline(ul.appendChild(el('li')), li[2]);
+      }
+      else if (!line.trim() || /^-{3,}$/.test(line.trim())) { ul = para = null; lists = []; }
+      else if (ul && /^\s{2,}/.test(line)) inline(ul.lastChild, ' ' + line.trim());
+      else { ul = null; lists = []; if (para) para.append(' '); else para = root.appendChild(el('p')); inline(para, line); }
+    }
+    return root;
+  }
+  try { if (localStorage.getItem('harness-tab') === 'jobs') setTab('jobs'); } catch {}
+
+  connect();
+  setInterval(() => refresh().catch(() => {}), 10000); // keeps "ago" times fresh
+</script>
+</body>
+</html>
