@@ -10,7 +10,8 @@ const FILE = process.env.HARNESS_POLICY || path.join(__dirname, 'policy.json');
 function load() {
   const p = JSON.parse(fs.readFileSync(FILE, 'utf8'));
   return {
-    ask: p.ask.map(r => ({ ...r, toolRe: new RegExp(r.tool), commandRe: r.command && new RegExp(r.command, 'i') })),
+    ask: p.ask.map(r => ({ ...r, toolRe: new RegExp(r.tool), commandRe: r.command && new RegExp(r.command, 'i'),
+      pathRe: r.path && new RegExp(r.path), contentRe: r.content && new RegExp(r.content) })),
     ok: (p.outsideCwdOk || []).map(d => path.resolve(d.replace(/^~(?=\/|\\)/, os.homedir()))),
     grants: p.grants || {},
   };
@@ -26,6 +27,9 @@ function check(e, policy = load()) {
   for (const r of policy.ask) {
     if (!r.toolRe.test(e.tool_name || '')) continue;
     if (r.commandRe && !r.commandRe.test(input.command || '')) continue;
+    if (r.pathRe && !r.pathRe.test(input.file_path || input.notebook_path || '')) continue;
+    // What a Write or Edit puts into the file (not what it removes).
+    if (r.contentRe && !r.contentRe.test([input.content, input.new_string, ...(input.edits || []).map(x => x.new_string)].filter(Boolean).join('\n'))) continue;
     if (r.outsideCwd) {
       const f = input.file_path || input.notebook_path;
       if (!f || !e.cwd) continue;
@@ -68,5 +72,19 @@ if (require.main === module) {
   assert.equal(mcp('mcp__atlassian__jira_create_issue'), 'external write via MCP');
   assert.equal(mcp('mcp__atlassian__jira_get_issue'), null);
   assert.equal(mcp('Read'), null);
+  const edit = (file_path, input) => check({ tool_name: 'Edit', tool_input: { file_path, ...input }, cwd: '/repo' }, p);
+  assert.equal(edit('/repo/a.dfy', { new_string: '  assume r >= b;' }), 'proof escape hatch');
+  assert.equal(edit('/repo/a.dfy', { new_string: 'lemma {:axiom} L()' }), 'proof escape hatch');
+  assert.equal(edit('/repo/a.dfy', { new_string: 'method {:verify false} M()' }), 'proof escape hatch');
+  assert.equal(check({ tool_name: 'MultiEdit', tool_input: { file_path: '/repo/a.dfy', edits: [{ new_string: 'x' }, { new_string: 'assume false;' }] }, cwd: '/repo' }, p), 'proof escape hatch');
+  assert.equal(edit('/repo/a.dfy', { old_string: 'assume x;', new_string: 'assert x;' }), null, 'removing one is fine');
+  assert.equal(edit('/repo/notes.md', { new_string: 'we assume nothing' }), null, 'only proof files');
+  assert.equal(edit('/repo/a.dfy', { new_string: '// the caller may presume' }), null);
+  // The same through the shell, the way agents often edit (seen in the M9 real run).
+  assert.equal(bash("echo 'lemma {:axiom} H(x: int) ensures x > 1' >> max.dfy"), 'proof escape hatch');
+  assert.equal(bash("sed -i '' 's/method Max/method {:verify false} Max/' max.dfy"), 'proof escape hatch');
+  assert.equal(bash("cat > max.dfy <<'EOF'\n{ r := a; assume r >= b; }\nEOF"), 'proof escape hatch');
+  assert.equal(bash("printf 'lemma Helper(x: int)' >> max.dfy"), null, 'a body-less lemma has no keyword to catch: the verifier does');
+  assert.equal(bash('echo assume >> notes.md'), null);
   console.log('policy ok');
 }

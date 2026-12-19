@@ -168,7 +168,24 @@ function peek(file) {
   } finally { fs.closeSync(fd); }
 }
 
-module.exports = { build, resolve, history, PROJECTS };
+// A launch's score from its transcript (M10): the last test command's result (Bash commands matching
+// testsRe; Claude marks a non-zero exit as an error) and the tokens it used. Assistant messages repeat
+// their usage on every content block, so it counts once per message id.
+function score(file, testsRe) {
+  const lines = read(file);
+  const tests = scan(lines).tools.filter(t => t.name === 'Bash' && testsRe && testsRe.test(t.label));
+  const last = tests.at(-1);
+  const usage = new Map();
+  for (const l of lines) if (l.type === 'assistant' && l.message?.usage) usage.set(l.message.id || l.uuid, l.message.usage);
+  let input = 0, output = 0;
+  for (const u of usage.values()) {
+    input += (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0);
+    output += u.output_tokens || 0;
+  }
+  return { exec: !last ? 'none' : last.error ? 'fail' : last.end ? 'pass' : 'none', tests: tests.length, tokens: { input, output } };
+}
+
+module.exports = { build, resolve, history, score, PROJECTS };
 
 if (require.main === module) {
   const assert = require('node:assert/strict');
@@ -214,6 +231,17 @@ if (require.main === module) {
   assert.equal(tl.main.tools[0].end, Date.parse(at('00:06')));
   assert.throws(() => resolve('/etc/passwd'));
   assert.equal(resolve(path.join(PROJECTS, 'x', 'y.jsonl')), path.join(PROJECTS, 'x', 'y.jsonl'));
+  // score(): the last test command decides exec; usage counts once per message.
+  const sf = path.join(dir, 'score.jsonl');
+  const bashUse = (id, command) => ({ type: 'assistant', timestamp: at('20:00'), message: { id: 'm-' + id, usage: { input_tokens: 10, cache_read_input_tokens: 90, output_tokens: 5 }, content: [use(id, 'Bash', { command })] } });
+  const result = (id, err) => ({ type: 'user', timestamp: at('20:01'), message: { content: [{ type: 'tool_result', tool_use_id: id, is_error: err, content: '' }] } });
+  fs.writeFileSync(sf, [bashUse('b1', 'dafny test tests.dfy'), result('b1', true), bashUse('b2', 'ls'), result('b2', false),
+    bashUse('b3', 'npm test'), result('b3', false), { type: 'assistant', timestamp: at('20:02'), message: { id: 'm-b3', usage: { input_tokens: 10, cache_read_input_tokens: 90, output_tokens: 5 }, content: [{ type: 'text', text: 'Tests pass.' }] } }].map(x => JSON.stringify(x)).join('\n'));
+  const tests = /\b(dafny\s+test|npm\s+test)\b/;
+  assert.deepEqual(score(sf, tests), { exec: 'pass', tests: 2, tokens: { input: 300, output: 15 } }, 'last test passed; m-b3 counted once');
+  fs.writeFileSync(sf, [bashUse('b1', 'dafny test tests.dfy'), result('b1', true)].map(x => JSON.stringify(x)).join('\n'));
+  assert.equal(score(sf, tests).exec, 'fail');
+  assert.equal(score(sf, /pytest/).exec, 'none');
   fs.rmSync(dir, { recursive: true });
   console.log('timeline ok');
 }

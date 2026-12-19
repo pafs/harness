@@ -8,6 +8,7 @@ const pty = require('node-pty');
 const sdlc = require('./sdlc');
 const timeline = require('./timeline');
 const reports = require('./reports');
+const verify = require('./verify');
 
 const home = os.homedir();
 const ROOTS = (process.env.HARNESS_REPOS || path.join(home, 'projects'))
@@ -27,7 +28,7 @@ const STRIP_ENV = ['CLAUDECODE', 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CODE_ENTRY
 
 const LANE_MS = Number(process.env.HARNESS_LANE_MS || 10_000); // how often sdlc/ is re-read
 const ptys = new Map(); // launch id -> pty
-const work = new Map(); // launch id -> { cwd, item, last } for lane reports
+const work = new Map(); // launch id -> { cwd, item, last, proof, proving } for lane reports
 const ITEM_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 const git = (cwd, ...args) => new Promise((resolve, reject) =>
@@ -105,19 +106,51 @@ async function submoduleWorktrees(repoDir, wt, branch) {
   }));
 }
 
-const api = { reportLanes() {} }; // filled in by start()
+// The judge (M10): a separate, read-only headless Claude in the worktree. Its fresh context never saw
+// the agent's reasoning; it reads the task and the code and says whether the contracts capture the task.
+// Its hooks point at a dead port, so it never shows up as a session or waits on the queue.
+const JUDGE = `You are reviewing finished work in this folder, as an independent judge. Read the task below, any TASK.md or
+sdlc/specs/SPEC-*.md, and the code with its requires/ensures (or its tests). Decide whether the contracts or tests capture what
+the task asks for, and whether something obviously important is missing (edge cases, authorization, inputs the spec never
+mentions). Do not change anything. Reply with only this JSON, nothing else:
+{"verdict": "pass" | "concerns" | "fail", "findings": ["one short sentence per finding"]}
+
+The task:
+`;
+function judge({ cwd, task, model }) {
+  const dir = path.resolve(String(cwd || ''));
+  if (!ROOTS.some(r => inside(dir, r)) || !fs.existsSync(dir)) throw new Error('judge: folder outside HARNESS_REPOS');
+  const env = { ...process.env, HARNESS_RUNNER_PORT: '9' };
+  for (const k of STRIP_ENV) delete env[k];
+  delete env.HARNESS_LAUNCH_ID;
+  const args = ['-p', JUDGE + String(task || '(no task text; use TASK.md or the spec)').slice(0, 8000), '--output-format', 'json',
+    '--allowedTools', 'Read,Grep,Glob', '--disallowedTools', 'Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch'];
+  if (model) args.push('--model', String(model));
+  return new Promise(resolve => execFile(CLAUDE, args, { cwd: dir, env, timeout: 300_000, maxBuffer: 10e6 }, (err, out) => {
+    let r = {};
+    try { r = JSON.parse(out); } catch {}
+    let v = null;
+    try { v = JSON.parse(String(r.result || '').match(/\{[\s\S]*\}/)[0]); } catch {}
+    const verdict = ['pass', 'concerns', 'fail'].includes(v?.verdict) ? v.verdict : 'error';
+    resolve({ verdict, findings: Array.isArray(v?.findings) ? v.findings.map(String).slice(0, 20) : verdict === 'error' ? [String(err?.message || r.result || 'no verdict').slice(0, 300)] : [],
+      cost: Number(r.total_cost_usd) || 0 });
+  }));
+}
+
+const api = { reportLanes() {}, verify() { return false; } }; // filled in by start()
 
 function start({ hub, token, machine }) {
   let ws = null, backoff = 1000;
   const send = msg => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg)); };
 
-  async function launch({ id, repo, item, mode, prompt, cols = 120, rows = 32 }) {
+  async function launch({ id, repo, item, mode, prompt, model, cols = 120, rows = 32 }) {
     try {
       if (!ITEM_RE.test(item || '')) throw new Error('item must be letters, digits, . _ -');
       // No repo: a plain session in the first repos folder (C:\\projects, ~/projects), no worktree or branch.
       const { cwd, branch } = repo ? await worktree(resolveRepo(repo), item) : { cwd: ROOTS[0], branch: null };
       const args = [];
       if (mode === 'auto' || mode === 'ask') args.push('--permission-mode', mode === 'ask' ? 'default' : 'auto');
+      if (model) args.push('--model', model);
       if (prompt || repo) args.push(prompt || `/${sdlc.PLUGIN}:sdlc ${item}`);
       const env = { ...process.env, HARNESS_LAUNCH_ID: id };
       for (const k of STRIP_ENV) delete env[k];
@@ -178,10 +211,16 @@ function start({ hub, token, machine }) {
   api.here = here;
 
   // Sends each launch's SDLC lane when it changed (or after a reconnect, when last is reset).
+  // A proof result rides along as the PROVE stage, also for launches with no sdlc/ folder.
   function reportLanes() {
     for (const [id, w] of work) {
       let lane;
       try { lane = sdlc.lane(w.cwd, w.item); } catch (err) { lane = { error: String(err.message) }; }
+      if (w.proof && !lane?.error) {
+        lane = lane || { n: null, proofOnly: true, stages: {}, milestones: [] };
+        lane.stages.PROVE = { status: w.proof.status === 'passed' ? 'approved' : w.proof.status };
+        lane.proof = w.proof;
+      }
       const s = JSON.stringify(lane);
       if (s !== w.last && ws && ws.readyState === 1) { w.last = s; send({ t: 'lane', id, lane }); }
     }
@@ -189,17 +228,75 @@ function start({ hub, token, machine }) {
   setInterval(reportLanes, LANE_MS).unref();
   api.reportLanes = reportLanes;
 
+  // Runs the proof checkers when the launch's provable files changed since the last run.
+  // Returns the fingerprint of the files whose result is on its way, or null when none is.
+  // A Stop during a run on other files marks that run stale, and it runs again after.
+  // ponytail: no cap on concurrent runs across launches; cap per runner if CPU contention hurts.
+  function proveLaunch(id) {
+    const w = work.get(id);
+    if (!w) return null;
+    let p;
+    try { p = verify.plan(w.cwd); } catch (err) { console.warn(`[runner] verifiers.json: ${err.message}`); return null; }
+    if (!p) return null;
+    if (w.proving) {
+      if (p.fingerprint !== w.proof?.fingerprint) w.again = true;
+      return p.fingerprint;
+    }
+    if (p.fingerprint === w.proof?.fingerprint) return null;
+    w.proving = true;
+    w.proof = { ...w.proof, status: 'running', fingerprint: p.fingerprint };
+    reportLanes();
+    verify.run(w.cwd, p).then(r => r, err => ({ status: 'error', proved: 0, failed: 0, timeout: 0, obligations: [], output: String(err.message) }))
+      .then(r => {
+        w.proving = false;
+        if (!work.has(id)) return;
+        w.proof = r || null;
+        writeReport(w).catch(err => console.warn(`[runner] proof report: ${err.message}`));
+        reportLanes();
+        if (w.again) { w.again = false; proveLaunch(id); }
+      });
+    return p.fingerprint;
+  }
+
+  // .harness/proof.md in the worktree: what the agent reads after a failed proof (the hub types
+  // only one line). Git ignores .harness/ through the repo's info/exclude, so it's never committed.
+  async function writeReport(w) {
+    const dir = path.join(w.cwd, '.harness'), file = path.join(dir, 'proof.md'), p = w.proof;
+    if (!p || p.status === 'passed') return fs.rmSync(file, { force: true });
+    if (!w.excluded) {
+      const exclude = path.resolve(w.cwd, await git(w.cwd, 'rev-parse', '--git-path', 'info/exclude'));
+      const has = fs.existsSync(exclude) && fs.readFileSync(exclude, 'utf8').split(/\r?\n/).includes('.harness/');
+      if (!has) { fs.mkdirSync(path.dirname(exclude), { recursive: true }); fs.appendFileSync(exclude, '\n.harness/\n'); }
+      w.excluded = true;
+    }
+    const src = (f, n) => { try { return fs.readFileSync(path.join(w.cwd, f), 'utf8').split(/\r?\n/)[n - 1]?.trim(); } catch { return null; } };
+    const open = p.failed + p.timeout, by = (p.verifiers || []).join(', ');
+    const lines = [p.status === 'error' ? `# The proof checker could not run (${by})`
+      : open ? `# Proof failed: ${open} of ${p.proved + open} obligations (${by})` : `# Proof is unsound: ${p.unsound} escape hatch(es) or vacuous proof(s) (${by})`, ''];
+    for (const o of p.obligations) {
+      const s = src(o.file, o.line);
+      lines.push(`- ${o.file}:${o.line}: ${o.kind === 'unsound' ? '[unsound] ' : ''}${o.message}`, ...(s ? [`  \`${s}\``] : []));
+    }
+    if (p.unsound) lines.push('', 'Unsound means the proof leans on something it never proved: an `assume`, an `{:axiom}`, `{:verify false}`, '
+      + 'a lemma without a body, or preconditions that can never hold together. Each counts as a failure until it is proved for real.');
+    if (p.timeout) lines.push('', `${p.timeout} obligation(s) ran out of time or resources: simplify the proof or add intermediate assertions.`);
+    if (p.output) lines.push('', '## Checker output', '', '```', p.output.trim(), '```');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(file, lines.join('\n') + '\n');
+  }
+  api.verify = proveLaunch;
+
   function onMessage(raw) {
     let m;
     try { m = JSON.parse(raw); } catch { return; }
     // The hub asks for a session's timeline or the list of recent sessions; transcripts live on this machine.
     // Scheduled-job reports live here too.
     const ASK = { repos: () => listRepos(), history: () => timeline.history(), timeline: () => timeline.build(timeline.resolve(m.file)),
-      reports: () => reports.list(), report: () => reports.read(m.file) };
+      reports: () => reports.list(), report: () => reports.read(m.file),
+      score: () => timeline.score(timeline.resolve(m.file), verify.testsRe()), judge: () => judge(m) };
     if (Object.hasOwn(ASK, m.t)) {
-      let data, error;
-      try { data = ASK[m.t](); } catch (err) { error = String(err.message || err); }
-      return send({ t: 'reply', req: m.req, data, error });
+      return Promise.resolve().then(() => ASK[m.t]())
+        .then(data => send({ t: 'reply', req: m.req, data }), err => send({ t: 'reply', req: m.req, error: String(err.message || err) }));
     }
     const p = ptys.get(m.id);
     if (m.t === 'launch') return launch(m);
@@ -246,5 +343,6 @@ function start({ hub, token, machine }) {
 // The runner calls this when a launched session stops, so its reply item names the current gate.
 const refreshLanes = () => api.reportLanes();
 const here = opts => api.here(opts);
+const prove = id => api.verify(id);
 
-module.exports = { start, resolveRepo, refreshLanes, listRepos, worktree, here };
+module.exports = { start, resolveRepo, refreshLanes, listRepos, worktree, here, prove };

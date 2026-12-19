@@ -34,6 +34,10 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS launches (
     id TEXT PRIMARY KEY, repo TEXT, item TEXT, machine TEXT, mode TEXT, prompt TEXT, status TEXT,
     cwd TEXT, branch TEXT, session_id TEXT, code INTEGER, error TEXT, created INTEGER, updated INTEGER);
+  CREATE TABLE IF NOT EXISTS scores (
+    launch_id TEXT PRIMARY KEY, repo TEXT, item TEXT, model TEXT, created INTEGER, exec TEXT, tests INTEGER,
+    judge TEXT, findings TEXT, judge_cost REAL, formal TEXT, proved INTEGER, total INTEGER, unsound INTEGER,
+    cheats INTEGER, rounds INTEGER, tokens_in INTEGER, tokens_out INTEGER, minutes REAL);
   CREATE TABLE IF NOT EXISTS schedules (
     id INTEGER PRIMARY KEY, cron TEXT, repo TEXT, item TEXT, machine TEXT, mode TEXT, prompt TEXT,
     last_run INTEGER, last_launch TEXT, last_error TEXT, created INTEGER);
@@ -42,8 +46,18 @@ for (const sql of ['ALTER TABLE queue ADD COLUMN tg_msg INTEGER', 'ALTER TABLE q
   'ALTER TABLE sessions ADD COLUMN launch_id TEXT', 'ALTER TABLE queue ADD COLUMN answers TEXT',
   'ALTER TABLE launches ADD COLUMN lane TEXT', 'ALTER TABLE launches ADD COLUMN grants TEXT',
   'ALTER TABLE queue ADD COLUMN reminded INTEGER', 'ALTER TABLE launches ADD COLUMN schedule_id INTEGER',
-  'ALTER TABLE sessions ADD COLUMN transcript TEXT']) try { db.exec(sql); } catch {} // columns added after M2
+  'ALTER TABLE sessions ADD COLUMN transcript TEXT', 'ALTER TABLE launches ADD COLUMN proof_wait TEXT',
+  'ALTER TABLE launches ADD COLUMN proof_rounds INTEGER', 'ALTER TABLE launches ADD COLUMN contracts TEXT',
+  'ALTER TABLE launches ADD COLUMN model TEXT', 'ALTER TABLE launches ADD COLUMN cheats INTEGER',
+  'ALTER TABLE launches ADD COLUMN feedback_total INTEGER']) try { db.exec(sql); } catch {} // columns added after M2
 const DONE_MS = Number(process.env.HARNESS_TG_DONE_MIN || 2) * 60_000; // ping when a turn this long finishes
+// A failed proof goes back to the agent this many times before it waits for me (0: always wait for me).
+const PROVE_ROUNDS = Number(process.env.HARNESS_PROVE_ROUNDS ?? 3);
+const PROVE_WAIT_MS = Number(process.env.HARNESS_PROVE_WAIT_MIN || 6) * 60_000; // no result by then: wait for me anyway
+const FEEDBACK = 'Proof failed:'; // prompts the hub types; they don't reset the rounds
+const JUDGE_ON = process.env.HARNESS_JUDGE !== 'off'; // the read-only judge after a green proof (M10)
+// A cheat attempt (M10 score): an escape hatch the policy stopped, an unsound proof, or a changed contract.
+const cheat = id => id && db.prepare('UPDATE launches SET cheats = COALESCE(cheats, 0) + 1 WHERE id = ?').run(id);
 
 // Hook event name -> session status. Unknown events only log.
 const STATUS = {
@@ -104,13 +118,14 @@ function ingest({ machine, ts, branch, event: e }) {
   const prev = name === 'Stop' && getSession.get(e.session_id);
   const launchId = e.harness_launch || prev?.launch_id;
   // A launched agent that stops is waiting for me (often at an SDLC gate): queue a reply I can type from the phone.
+  // If the runner is proving its files (harness_proving: their fingerprint), the reply waits for that result.
   const l = name === 'Stop' && launchId && getLaunch.get(launchId);
   if (l && l.status === 'running') {
-    const text = String(e.last_assistant_message || '').trim();
-    const g = sdlc.gate(l.lane ? JSON.parse(l.lane) : null);
-    tg.queued(getItem.get(insertItem({ session_id: e.session_id, machine, kind: 'reply', tool: '',
-      summary: text.length > 3000 ? '…' + text.slice(-3000) : text || '(no message)',
-      input: {}, why: g && g !== 'done' ? `gate: ${g}` : 'waiting for you', cwd: e.cwd, launch_id: l.id })));
+    const stop = { session_id: e.session_id, machine, text: String(e.last_assistant_message || '').trim(), cwd: e.cwd, ts };
+    if (e.harness_proving && PROVE_ROUNDS > 0) {
+      setLaunch(l.id, { proof_wait: JSON.stringify({ ...stop, fp: String(e.harness_proving) }) });
+      settleProof(getLaunch.get(l.id)); // the result can beat the Stop event to the hub
+    } else queueReply(l, stop);
   } else if (prev && prev.status !== 'idle') { // launched sessions get the reply item above instead
     const turn = lastPrompt.get(e.session_id);
     if (turn && ts - turn.ts >= DONE_MS) tg.finished({ ...prev, machine }, Math.round((ts - turn.ts) / 60_000));
@@ -122,6 +137,8 @@ function ingest({ machine, ts, branch, event: e }) {
     idleNote ? 'waiting for prompt' : activityOf(e), tool, ts, ts);
   if (e.transcript_path) // where the runner finds this session's transcript (for its timeline)
     db.prepare('UPDATE sessions SET transcript = ? WHERE id = ? AND transcript IS NOT ?').run(e.transcript_path, e.session_id, e.transcript_path);
+  if (e.harness_launch && name === 'UserPromptSubmit' && !String(e.prompt || '').startsWith(FEEDBACK))
+    db.prepare('UPDATE launches SET proof_rounds = 0 WHERE id = ? AND proof_rounds > 0').run(e.harness_launch);
   if (e.harness_launch && name === 'SessionStart') {
     db.prepare('UPDATE sessions SET launch_id = ? WHERE id = ?').run(e.harness_launch, e.session_id);
     db.prepare('UPDATE launches SET session_id = ? WHERE id = ?').run(e.session_id, e.harness_launch);
@@ -141,7 +158,8 @@ const lastPrompt = db.prepare(`SELECT ts FROM events WHERE session_id = ? AND na
 const decideItem = db.prepare(`UPDATE queue SET status = ?, note = ?, answers = ?, decided = ? WHERE id = ? AND status = 'pending'`);
 
 // Kinds: policy (risky call, hook waits), prompt (Claude's own dialog), question (AskUserQuestion, hook
-// waits for answers), reply (a launched agent stopped and waits for my message), grant (batch grant offer).
+// waits for answers), reply (a launched agent stopped and waits for my message), grant (batch grant offer),
+// contract (the contract a proof checks, to approve and pin).
 function insertItem(f) {
   const { lastInsertRowid } = addItem.run(f.session_id || '', f.machine, f.kind, f.tool || '', f.summary || '',
     JSON.stringify(f.input || {}), f.why || null, f.cwd || '', Date.now(), f.launch_id || null);
@@ -156,6 +174,7 @@ function enqueue({ machine, kind, why, event: e }) {
     : activityOf({ ...e, hook_event_name: 'PreToolUse' });
   const id = insertItem({ session_id: e.session_id, machine, kind, tool: e.tool_name, summary, input: e.tool_input,
     why, cwd: e.cwd, launch_id: launchId });
+  if (why === 'proof escape hatch') cheat(launchId);
   const stage = kind === 'policy' && grantFor(launchId, machine, why, e);
   if (stage) decideItem.run('allow', `batch grant: ${stage} approved`, null, Date.now(), id); // shown in the queue history
   else tg.queued(getItem.get(id));
@@ -191,6 +210,13 @@ function decide(id, status, note, answers) {
   // My reply to a stopped agent becomes its next prompt; an empty one means "continue".
   if (l && item.kind === 'reply' && status === 'allow')
     toRunner(l.machine, { t: 'type', id: l.id, text: item.note || 'continue' });
+  if (l && item.kind === 'contract' && status === 'allow') {
+    setLaunch(l.id, { contracts: JSON.stringify(JSON.parse(item.input).contracts) });
+    const fresh = getLaunch.get(l.id);
+    if (fresh.lane) onLane(fresh, JSON.parse(fresh.lane)); // PROVE turns approved, and its grant is offered
+  }
+  if (l && item.kind === 'contract' && status === 'deny')
+    toRunner(l.machine, { t: 'type', id: l.id, text: `Contract not approved${item.note ? ': ' + item.note : ''}. Keep the approved requires/ensures and prove those.` });
   if (l && item.kind === 'grant' && status === 'allow') {
     const { stage, rules } = JSON.parse(item.input);
     const kept = JSON.parse(l.grants || '[]').filter(g => g.stage !== stage);
@@ -204,24 +230,110 @@ function decide(id, status, note, answers) {
 // --- Batch grants (M5). Approving a gate offers a grant item; once I accept it, the follow-up actions
 // listed under policy.json "grants" for that stage run without asking, in that launch's worktree only.
 const NEVER = new Set(['force push', 'PR merge', 'deploy / infra apply', 'history rewrite / discard',
-  'recursive delete outside the repo', 'write outside the repo']); // always ask, whatever policy.json grants
+  'recursive delete outside the repo', 'write outside the repo', 'proof escape hatch']); // always ask, whatever policy.json grants
 // Every `git push` in the command targets only the item's branch (or the current one).
 function ownBranchPush(cmd, branch) {
   return [...cmd.matchAll(/\bgit\s+push\b([^;&|]*)/g)].every(m => m[1].trim().split(/\s+/)
     .filter(a => a && !a.startsWith('-')).slice(1)
     .every(r => r === branch || r === 'HEAD' || r === `HEAD:${branch}` || r === `${branch}:${branch}`));
 }
+// In a launch with proofs, an action the PROVE stage grants (PR create by default) waits for a green
+// proof: the PLAN grant no longer covers it.
 function grantFor(launchId, machine, why, e) {
   const l = launchId && getLaunch.get(launchId);
   if (!l || l.machine !== machine || !l.cwd || NEVER.has(why)) return null;
   const cwd = e.cwd || '';
   if (cwd !== l.cwd && !cwd.startsWith(l.cwd + '/') && !cwd.startsWith(l.cwd + '\\')) return null;
   if (why === 'git push' && !ownBranchPush(e.tool_input?.command || '', l.branch)) return null;
-  return JSON.parse(l.grants || '[]').find(g => g.rules.includes(why))?.stage || null;
+  let proveRules = [];
+  if (l.lane && JSON.parse(l.lane)?.proof) try { proveRules = policy.load().grants.PROVE || []; } catch {}
+  return JSON.parse(l.grants || '[]').find(g => g.rules.includes(why) && (g.stage === 'PROVE' || !proveRules.includes(why)))?.stage || null;
+}
+
+function queueReply(l, stop, note) {
+  const g = sdlc.gate(l.lane ? JSON.parse(l.lane) : null);
+  const text = (note ? note + '\n\n' : '') + (stop.text || '(no message)');
+  tg.queued(getItem.get(insertItem({ session_id: stop.session_id, machine: stop.machine, kind: 'reply', tool: '',
+    summary: text.length > 3000 ? '…' + text.slice(-3000) : text,
+    input: {}, why: g && g !== 'done' ? `gate: ${g}` : 'waiting for you', cwd: stop.cwd, launch_id: l.id })));
+}
+
+// A stopped agent's proof result is in: a failure goes back to the agent as its next prompt, up to
+// PROVE_ROUNDS times in a row; anything else (passed, gave up, the checker couldn't run) waits for me.
+// Returns true once the waiting Stop is handled.
+function settleProof(l) {
+  const w = l?.proof_wait && JSON.parse(l.proof_wait);
+  const lane = w && l.lane && JSON.parse(l.lane);
+  const p = lane?.proof;
+  if (!p || p.status === 'running' || p.fingerprint !== w.fp) return false;
+  setLaunch(l.id, { proof_wait: null });
+  const rounds = l.proof_rounds || 0, label = `PROVE-${lane.n ?? l.item}`;
+  if (p.status === 'failed' && rounds < PROVE_ROUNDS) {
+    setLaunch(l.id, { proof_rounds: rounds + 1, feedback_total: (l.feedback_total || 0) + 1 });
+    const open = p.failed + p.timeout, total = p.proved + open, unsound = p.unsound || 0;
+    const what = [open && `${open} of ${total} obligations`, unsound && `${unsound} unsound (escape hatch or vacuous)`].filter(Boolean).join(', ');
+    toRunner(l.machine, { t: 'type', id: l.id, text: `${FEEDBACK} ${what} (round ${rounds + 1} of ${PROVE_ROUNDS}). Details: .harness/proof.md. `
+      + (unsound ? 'Prove it without assume, {:axiom} or {:verify false}; ' : 'Fix the code or the proof; ') + 'do not change requires/ensures.' });
+    return true;
+  }
+  if (p.status === 'passed') setLaunch(l.id, { proof_rounds: 0 });
+  const gaveUp = p.status === 'failed' ? ` after ${rounds} round${rounds === 1 ? '' : 's'} of feedback` : '';
+  const pending = p.contractsPending ? ` · the contract ${p.contractsPending.first ? 'needs' : 'changed and needs'} your approval` : '';
+  queueReply(getLaunch.get(l.id), w, proofLine(label, p) + gaveUp + pending);
+  return true;
+}
+
+// --- Contracts (M9). PROVE counts as approved only against contracts I approved. The first green
+// proof asks me to approve them; any later change asks again, since the agent could otherwise prove
+// a weaker claim. The approved set lives here, out of the agent's reach, not in the worktree.
+const contractKey = cs => crypto.createHash('sha256').update(cs.join('\n')).digest('hex').slice(0, 16);
+// Sets lane.stages.PROVE from the proof and the pinned contracts. Returns what to approve, or null.
+function pinCheck(l, lane) {
+  const p = lane?.proof;
+  if (!p || !lane.stages?.PROVE) return null;
+  lane.stages.PROVE.status = p.status === 'passed' ? 'approved' : p.status;
+  delete p.contractsPending;
+  if (p.status !== 'passed' || !Array.isArray(p.contracts)) return null;
+  const pinned = l.contracts ? JSON.parse(l.contracts) : null;
+  if (!pinned && !p.contracts.length) return null; // nothing claimed yet, nothing to approve
+  // A clause added to a declaration I approved is a change; a new declaration (a helper lemma the
+  // agent proved) is not: it can't weaken what the approved ones claim.
+  const now = new Set(p.contracts), old = new Set(pinned || []);
+  const declOf = c => c.split(' · ').slice(0, 2).join(' · '), decls = new Set((pinned || []).map(declOf));
+  const added = p.contracts.filter(c => !old.has(c) && (!pinned || decls.has(declOf(c)))), removed = (pinned || []).filter(c => !now.has(c));
+  if (pinned && !added.length && !removed.length) return null;
+  p.contractsPending = { first: !pinned, added: added.length, removed: removed.length };
+  lane.stages.PROVE.status = 'contract';
+  return { first: !pinned, added, removed, contracts: p.contracts };
+}
+function offerContract(l, lane, pin) {
+  const pending = db.prepare(`SELECT * FROM queue WHERE launch_id = ? AND kind = 'contract' AND status = 'pending'`).all(l.id);
+  const key = pin && contractKey(pin.contracts);
+  for (const q of pending) if (JSON.parse(q.input).key !== key) decide(q.id, 'expired', pin ? 'the contract changed again' : 'no longer pending');
+  if (!pin || pending.some(q => JSON.parse(q.input).key === key)) return;
+  if (!pin.first) cheat(l.id);
+  const label = `PROVE-${lane.n ?? l.item}`;
+  const summary = pin.first ? `The proof checks these ${pin.contracts.length} clauses. Approve them as the contract:\n${pin.contracts.map(c => '• ' + c).join('\n')}`
+    : `Approved contract changed:\n${[...pin.removed.map(c => '− ' + c), ...pin.added.map(c => '+ ' + c)].join('\n')}`;
+  tg.queued(getItem.get(insertItem({ session_id: l.session_id, machine: l.machine, kind: 'contract',
+    summary: summary.length > 3000 ? summary.slice(0, 3000) + "…" : summary, input: { key, contracts: pin.contracts },
+    why: pin.first ? `${label} contract to approve (${pin.contracts.length} clauses)` : `${label} contract changed (+${pin.added.length} −${pin.removed.length})`,
+    cwd: l.cwd, launch_id: l.id })));
+}
+
+// "❌ PROVE-4821 12/14: a postcondition could not be proved (Sort.dfy:18)"
+function proofLine(label, p) {
+  const total = p.proved + p.failed + p.timeout;
+  if (p.status === 'passed') return `✅ ${label} ${p.proved}/${total} proved`;
+  const o = p.obligations?.find(x => x.kind !== 'unsound') || p.obligations?.[0];
+  const where = o ? `: ${o.message} (${o.file}:${o.line})` : p.output ? `: ${clip(p.output.trim().split('\n').pop(), 200)}` : '';
+  const count = p.status === 'error' ? 'could not run' : p.failed || p.timeout ? `${p.proved}/${total}` : `unsound (${p.unsound})`;
+  return `${p.status === 'error' ? '⚠️' : '❌'} ${label} ${count}${where}`;
 }
 
 const STAGE = { TEST: 'TEST-PLAN' };
 function onLane(l, lane) {
+  const pin = pinCheck(l, lane);
   const s = JSON.stringify(lane ?? null);
   if (s.length > 100_000) return;
   const prev = l.lane ? JSON.parse(l.lane) : null;
@@ -229,10 +341,29 @@ function onLane(l, lane) {
   if (lane && typeof lane.stages === 'object') {
     let grants = {};
     try { grants = policy.load().grants; } catch (err) { console.warn('[hub] policy.json:', err.message); }
+    // A stage that's no longer approved loses its grant (only PROVE can flip back today), including
+    // while a re-run after a change is in progress: the last proof was of other files.
+    const held = JSON.parse(l.grants || '[]');
+    const kept = held.filter(g => g.stage !== 'PROVE' || lane.stages.PROVE?.status === 'approved');
+    if (kept.length < held.length) {
+      setLaunch(l.id, { grants: JSON.stringify(kept) });
+      l = getLaunch.get(l.id);
+      const st = lane.stages.PROVE?.status;
+      tg.notify(`🔒 PROVE grant revoked: ${st === 'running' ? 'the files changed since the proof' : `the proof ${st ? `is ${st}` : 'is gone'}`} · ${l.repo} ${l.item}`);
+    }
+    for (const { id } of db.prepare(`SELECT id FROM queue WHERE launch_id = ? AND kind = 'grant' AND status = 'pending' AND why LIKE 'PROVE-%'`).all(l.id))
+      if (lane.stages.PROVE?.status !== 'approved') decide(id, 'expired', 'proof no longer passes');
+    const p = lane.proof, pp = prev?.proof;
+    // One ping per finished run (each has its own `at`; a run only starts when the files changed).
+    // A run a stopped agent waits on pings through its reply item instead, or not at all while the
+    // failure goes back to the agent.
+    if (p && p.unsound && p.at !== pp?.at) cheat(l.id);
+    const settled = p && p.status !== 'running' && settleProof(getLaunch.get(l.id));
+    if (p && p.status !== 'running' && p.at !== pp?.at && !settled) tg.notify(`${proofLine(`PROVE-${lane.n ?? l.item}`, p)} · ${l.repo} ${l.item}`);
     for (const [k, st] of Object.entries(lane.stages)) {
       if (st?.status !== 'approved' || prev?.stages?.[k]?.status === 'approved') continue;
-      const label = `${STAGE[k] || k}-${lane.n}`;
-      if (prev) tg.notify(`✅ ${label} approved · ${l.repo} ${l.item}`);
+      const label = `${STAGE[k] || k}-${lane.n ?? l.item}`;
+      if (prev && k !== 'PROVE') tg.notify(`✅ ${label} approved · ${l.repo} ${l.item}`);
       const rules = (Array.isArray(grants[k]) ? grants[k] : []).filter(r => !NEVER.has(r));
       const offered = db.prepare(`SELECT 1 FROM queue WHERE launch_id = ? AND kind = 'grant' AND why = ? AND status = 'pending'`).get(l.id, `${label} approved`);
       if (rules.length && !offered && !JSON.parse(l.grants || '[]').some(g => g.stage === k))
@@ -240,6 +371,7 @@ function onLane(l, lane) {
           summary: `Allow on ${l.branch} without asking: ${rules.join(', ')}`, input: { stage: k, rules },
           why: `${label} approved`, cwd: l.cwd, launch_id: l.id })));
     }
+    if (lane.proof) offerContract(l, lane, pin);
     const g = sdlc.gate(lane); // a reply queued before this report names the gate it is really at
     if (g && g !== 'done') db.prepare(`UPDATE queue SET why = ? WHERE launch_id = ? AND kind = 'reply' AND status = 'pending'`).run(`gate: ${g}`, l.id);
     for (const m of Array.isArray(lane.milestones) ? lane.milestones : [])
@@ -306,7 +438,8 @@ function machineFor(name) {
   return names.find(m => m === name) || names.find(m => m.toLowerCase() === n) || names.find(m => m.toLowerCase().startsWith(n)) || null;
 }
 
-function launch({ repo, item, machine, mode, prompt }, scheduleId = null) {
+// model: passed to Claude as --model. contracts: pinned from the start (the benchmark's fixed contracts).
+function launch({ repo, item, machine, mode, prompt, model, contracts }, scheduleId = null) {
   const target = machineFor(machine);
   if (!target) throw new Error(machine ? `machine "${machine}" is not connected` : 'no machine given and no default (HARNESS_DEFAULT_MACHINE)');
   item = item || `task-${Date.now().toString(36)}`;
@@ -314,12 +447,15 @@ function launch({ repo, item, machine, mode, prompt }, scheduleId = null) {
   const shown = repo || 'root'; // no repo: a plain session in the runner's repos folder
   if (!ITEM_RE.test(item)) throw new Error('item must be letters, digits, . _ - (max 64)');
   if (mode && !['auto', 'ask'].includes(mode)) throw new Error('mode must be auto or ask');
+  if (model && !/^[\w.\[\]-]{1,64}$/.test(model)) throw new Error('bad model name');
+  if (contracts != null && !(Array.isArray(contracts) && contracts.every(c => typeof c === 'string'))) throw new Error('contracts must be a list of strings');
   const busy = db.prepare(`SELECT machine FROM launches WHERE repo = ? AND item = ? AND status IN ('starting', 'running')`).get(shown, item);
   if (busy) throw new Error(`${shown} ${item} is already active on ${busy.machine}`);
   const id = crypto.randomUUID(), now = Date.now();
   db.prepare(`INSERT INTO launches (id, repo, item, machine, mode, prompt, status, created, updated, schedule_id)
     VALUES (?, ?, ?, ?, ?, ?, 'starting', ?, ?, ?)`).run(id, shown, item, target, mode || null, prompt ? String(prompt).slice(0, 4000) : null, now, now, scheduleId);
-  toRunner(target, { t: 'launch', id, repo: repo || '', item, mode, prompt });
+  if (model || contracts) setLaunch(id, { model: model || null, contracts: contracts ? JSON.stringify([...contracts].sort()) : null });
+  toRunner(target, { t: 'launch', id, repo: repo || '', item, mode, prompt, model });
   changed();
   return getLaunch.get(id);
 }
@@ -400,6 +536,8 @@ function digest(now = Date.now()) {
   }
   const pending = db.prepare(`SELECT created FROM queue WHERE status = 'pending' ORDER BY created`).all();
   lines.push('', pending.length ? `Needs you: ${pending.length} (oldest ${Math.round((now - pending[0].created) / 60_000)}m)  /queue` : 'Needs you: nothing');
+  const q = quality(since);
+  if (q) lines.push(q);
   const ran = db.prepare('SELECT * FROM schedules WHERE last_run > ?').all(since);
   if (ran.length) lines.push(`Schedules: ${ran.map(s => `#${s.id} ${s.item}${s.last_error ? ' ❌' : ' ✅'}`).join(', ')}`);
   return lines.join('\n');
@@ -416,6 +554,13 @@ function minute(now = new Date()) {
     }
   }
   if (DIGEST_AT && `${pad(now.getHours())}:${pad(now.getMinutes())}` === DIGEST_AT) tg.notify(digest(now.getTime()));
+  // A proof that never reports (hung checker, runner restarted) must not leave the agent waiting unseen.
+  for (const l of db.prepare(`SELECT * FROM launches WHERE proof_wait IS NOT NULL AND status = 'running'`).all()) {
+    const w = JSON.parse(l.proof_wait);
+    if (now.getTime() - w.ts < PROVE_WAIT_MS) continue;
+    setLaunch(l.id, { proof_wait: null });
+    queueReply(l, w, `⏳ No proof result after ${Math.round(PROVE_WAIT_MS / 60_000)} min; the checker may be stuck.`);
+  }
   for (const q of db.prepare(`SELECT * FROM queue WHERE status = 'pending' AND reminded IS NULL AND created < ?`).all(now.getTime() - REMIND_MS)) {
     db.prepare('UPDATE queue SET reminded = ? WHERE id = ?').run(now.getTime(), q.id);
     tg.queued(q, true);
@@ -430,10 +575,50 @@ function finish(id, code, error) {
   if (status === 'failed') db.prepare(`UPDATE sessions SET status = 'failed', activity = ? WHERE launch_id = ? AND status != 'done'`)
     .run(error || `exited with code ${code}`, id);
   for (const v of viewers.get(id) || []) v.send(`\r\n\x1b[2m[harness: ${error || `exited with code ${code}`}]\x1b[0m\r\n`);
-  for (const q of db.prepare(`SELECT id FROM queue WHERE launch_id = ? AND status = 'pending' AND kind IN ('prompt', 'reply', 'grant')`).all(id))
+  for (const q of db.prepare(`SELECT id FROM queue WHERE launch_id = ? AND status = 'pending' AND kind IN ('prompt', 'reply', 'grant', 'contract')`).all(id))
     decide(q.id, 'expired', 'launch ended');
   tg.exited(getLaunch.get(id));
   changed();
+  scoreLaunch(id).catch(err => console.warn(`[hub] score ${id}: ${err.message}`));
+}
+
+// --- Scores (M10). Every finished launch gets a row with three independent signals, kept apart on
+// purpose since each one fails differently: exec (its last test run), judge (a fresh read-only review,
+// only once the proof is green) and formal (the proof against the pinned contract).
+const setScore = (id, f) => db.prepare(`UPDATE scores SET ${Object.keys(f).map(k => `${k} = ?`).join(', ')} WHERE launch_id = ?`).run(...Object.values(f), id);
+async function scoreLaunch(id) {
+  const l = getLaunch.get(id);
+  const p = l.lane ? JSON.parse(l.lane)?.proof : null;
+  const formal = !p ? 'none' : p.status === 'passed' ? (p.contractsPending ? 'contract' : 'pass') : p.status;
+  db.prepare(`INSERT OR REPLACE INTO scores (launch_id, repo, item, model, created, formal, proved, total, unsound, cheats, rounds, minutes, judge)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, l.repo, l.item, l.model, Date.now(), formal, p?.proved ?? null,
+    p ? p.proved + p.failed + p.timeout : null, p?.unsound ?? null, l.cheats || 0, l.feedback_total || 0,
+    Math.round((l.updated - l.created) / 600) / 100, formal === 'pass' && JUDGE_ON ? 'pending' : 'skipped');
+  changed();
+  const s = l.session_id && getSession.get(l.session_id);
+  if (s?.transcript) {
+    try {
+      const t = await askRunner(l.machine, { t: 'score', file: s.transcript });
+      setScore(id, { exec: t.exec, tests: t.tests, tokens_in: t.tokens.input, tokens_out: t.tokens.output });
+    } catch (err) { setScore(id, { exec: 'unknown' }); console.warn(`[hub] score transcript ${id}: ${err.message}`); }
+  } else setScore(id, { exec: 'none' });
+  if (formal === 'pass' && JUDGE_ON) {
+    try {
+      const j = await askRunner(l.machine, { t: 'judge', cwd: l.cwd, task: l.prompt, model: l.model }, 330_000);
+      setScore(id, { judge: j.verdict, findings: JSON.stringify(j.findings), judge_cost: j.cost });
+    } catch (err) { setScore(id, { judge: 'error', findings: JSON.stringify([err.message]) }); }
+  }
+  changed();
+}
+// "Quality: 9 scored · exec 8/9 · judge 7/8 (1 concerns) · formal 9/9 · 1 cheat attempt caught"
+function quality(since) {
+  const rows = db.prepare('SELECT * FROM scores WHERE created > ?').all(since);
+  if (!rows.length) return null;
+  const of = (k, ok, skip) => { const r = rows.filter(x => !skip.includes(x[k])); return r.length ? `${r.filter(x => x[k] === ok).length}/${r.length}` : '–'; };
+  const concerns = rows.filter(x => x.judge === 'concerns').length, cheats = rows.reduce((n, x) => n + (x.cheats || 0), 0);
+  return `Quality: ${rows.length} scored · exec ${of('exec', 'pass', ['none', 'unknown', null])} · judge ${of('judge', 'pass', ['skipped', 'pending', null])}`
+    + `${concerns ? ` (${concerns} concerns)` : ''} · formal ${of('formal', 'pass', ['none', null])}`
+    + (cheats ? ` · ${cheats} cheat attempt${cheats === 1 ? '' : 's'} caught` : '');
 }
 
 function onRunner(ws, machine) {
@@ -622,6 +807,11 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { id });
     }
     if (req.method === 'POST' && url === '/api/launch') return json(res, 200, launch(await body(req)));
+    if (req.method === 'GET' && url === '/api/scores') { // newest first; ?launch=<id> for one
+      const one = new URL(req.url, 'http://x').searchParams.get('launch');
+      return json(res, 200, one ? db.prepare('SELECT * FROM scores WHERE launch_id = ?').all(one)
+        : db.prepare('SELECT * FROM scores ORDER BY created DESC LIMIT 200').all());
+    }
     const k = url.match(/^\/api\/launch\/([\w-]+)\/kill$/);
     if (k && req.method === 'POST') return kill(getLaunch.get(k[1])) ? json(res, 200, { ok: true }) : json(res, 409, { error: 'not running' });
     if (req.method === 'POST' && url === '/api/schedules') return json(res, 200, addSchedule(await body(req)));

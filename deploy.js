@@ -13,7 +13,7 @@ const tokenFile = path.join(os.homedir(), '.harness-token');
 const token = process.env.HARNESS_TOKEN || (fs.existsSync(tokenFile) ? fs.readFileSync(tokenFile, 'utf8').trim() : '');
 
 // The same set as `npm run pack:win`: code, config and docs; no db, logs, node_modules or tests' output.
-const top = fs.readdirSync(__dirname).filter(f => /\.(js|ps1|cmd|md)$/.test(f) || ['package.json', 'package-lock.json', 'policy.json'].includes(f));
+const top = fs.readdirSync(__dirname).filter(f => /\.(js|ps1|cmd|md)$/.test(f) || ['package.json', 'package-lock.json', 'policy.json', 'verifiers.json'].includes(f));
 const files = {};
 for (const f of top) files[f] = fs.readFileSync(path.join(__dirname, f)).toString('base64');
 for (const dir of ['ui', 'app']) for (const f of fs.readdirSync(path.join(__dirname, dir)))
