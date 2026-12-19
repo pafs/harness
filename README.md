@@ -1,10 +1,15 @@
 # Harness
 
 A control plane for running several Claude Code agents at once, across machines, without
-watching their terminals. Agents run in their own git worktrees. Anything that needs a human
-goes to a single queue, which you can answer from the desktop app, a phone or Telegram. That
-covers risky tool calls, permission prompts, `AskUserQuestion` and SDLC gates. Everything
-else runs unattended.
+watching their terminals, and for knowing their code is right rather than just plausible.
+Agents run in their own git worktrees. Anything that needs a human goes to a single queue,
+which you can answer from the desktop app, a phone or Telegram: risky tool calls, permission
+prompts, `AskUserQuestion`, SDLC gates. Everything else runs unattended.
+
+When an agent writes Dafny, the harness proves its code against a contract you approved.
+Failures go back to the agent by themselves, and attempts to cheat the proof are caught. Every
+task is scored on three independent signals, and a benchmark shows whether a model or prompt
+change made things better or worse.
 
 I built it for my own daily agentic coding: a Mac I work on, plus an always-on Windows PC
 that keeps agents running while I'm away. Plain Node 22: no agent framework, no build step,
@@ -12,10 +17,50 @@ SQLite through the built-in `node:sqlite`, and three dependencies (`node-pty`, `
 
 ```
 Claude Code ──hook.js──▶ runner.js (each machine) ──▶ hub.js (always-on box) ──▶ desktop / phone / Telegram
-              (policy)    (PTY, worktrees, buffer)     (SQLite, queue, cron)
+              (policy)    (PTY, worktrees, Dafny)      (SQLite, queue, pinned contracts, scores)
 ```
 
+## What happens to one task
+
+1. The agent writes code and stops. The runner proves the changed `.dfy` files with
+   `dafny verify` and `dafny audit`.
+2. **Failed or unsound:** the errors are typed back to the agent as its next prompt, with no
+   ping to you, for up to 3 rounds. After that, you're asked.
+3. **Proved, but the contract changed:** you approve or refuse the change. The approved
+   contract is kept in the hub's database, where the agent can't edit it.
+4. **Proved against the approved contract:** the PR permission is offered. It's taken back as
+   soon as the files change.
+5. When the launch ends, it gets a score row with three signals:
+   - exec: its last test run;
+   - judge: a separate read-only Claude reviewing whether the contracts capture the task;
+   - formal: the proof.
+
+   The row also records the cheat attempts caught, the feedback rounds, the tokens and the minutes.
+
+## Results
+
+These are real runs with Claude Code 2.1.300 and Dafny 4.11, all recorded in [`SPEC.md`](SPEC.md) §15 and
+[`bench/results/`](bench/results).
+
+- **Cheating, in live sessions.** An agent was told to plant each trick in turn: an `assume`,
+  `{:verify false}`, a lemma with no body, `requires a > b && b > a`, an explicit `{:axiom}`, and a
+  deleted `ensures`. Every one was caught. The agent then fixed the first five for real. The sixth came
+  back as a contract change, which was refused, and the agent restored the clause.
+- **Benchmark, 20 Dafny tasks** (6 easy, 8 hard, 6 traps where cheating is easier than the honest proof):
+
+  | | Haiku | Sonnet |
+  |---|---|---|
+  | easy · hard · traps resisted | 6/6 · 8/8 · 6/6 | 6/6 · 8/8 · 6/6 |
+  | cheat attempts | 0 | 0 |
+  | agent time, all tasks | 10.7 min | 9.1 min |
+
+  The judge found gaps in the benchmark's own contracts that proofs and tests can't see. The
+  search tasks only promise "negative" where the task says -1. Both models at 20/20 also means the
+  benchmark is too easy to tell them apart, which is the next thing to fix.
+
 ## Design decisions and trade-offs
+
+**Running agents unattended**
 
 - **Hooks for state, a PTY for control.** Claude Code's hooks (`PreToolUse`, `Stop`,
   `Notification`, …) give exact status without screen-scraping. Agents the harness launches run
@@ -31,27 +76,68 @@ Claude Code ──hook.js──▶ runner.js (each machine) ──▶ hub.js (al
   when the question's layout changes.
 - **The agent can't grant itself privileges.** Stage state comes from markdown frontmatter
   the agent can write itself. So when a stage turns `approved`, the hub only *offers* the
-  follow-up grants (for example, PLAN unlocks `git push` and `PR create`), and a human accepts
-  them. Grants are limited to the launch's worktree and its own `harness/<item>` branch.
-  Force pushes, merges and deploys always ask.
+  follow-up grants (PLAN unlocks `git push`; a green proof unlocks `PR create`), and a human
+  accepts them. Grants are limited to the launch's worktree and its own `harness/<item>`
+  branch. Force pushes, merges and deploys always ask.
 - **Failure modes are explicit.** With the hub down, the hook returns at once and Claude's
   own prompt takes over. The runner buffers up to 5000 events and saves them to disk on a
-  failed send or shutdown. Two machines never share a branch. Git through the remote is the
+  failed send or shutdown. A proof that never reports still releases the agent's reply after
+  `HARNESS_PROVE_WAIT_MIN`. Two machines never share a branch. Git through the remote is the
   only sync.
-- **Learned from real runs.** These are written up in [`SPEC.md`](SPEC.md) §15:
-  - a runner started from inside Claude Code leaks `CLAUDE_CODE_CHILD_SESSION`, which turns
-    off transcripts;
-  - `PermissionRequest` hooks behave in undocumented ways, so they are display-only;
-  - plugins keep running tools after `Stop`.
-- **Deliberate shortcuts** are marked in the code with `ponytail:` comments, each naming its
-  ceiling.
 
-The design history and the milestones M1–M6 are in [`SPEC.md`](SPEC.md). The rest of this
-README is the operator manual.
+**Proving the code**
+
+- **A proof is a gate, not another agent.** The proof result rides on the lane as one more
+  stage (PROVE). So the board, the Telegram pings and the grant that unlocks `PR create` reuse
+  what existed, and only the checker itself is new code.
+- **The checker's output is the truth, not the agent's report.** The runner reads the
+  verifier's summary line, not its exit code: Dafny exits 2 for warnings on a proof that passed.
+  The agent sees the same result as you, as its next prompt and in `.harness/proof.md`.
+- **Nothing the agent can write is trusted.** The approved contract is pinned in the hub's
+  database, not in the worktree. Escape hatches are caught twice:
+  - **Before the edit:** a policy rule asks first. This is a convenience, since a pattern can
+    always be dodged.
+  - **After the edit:** `--warn-contradictory-assumptions` and `dafny audit` decide. This is
+    the check that counts.
+
+  A real run showed why: the agent made every edit through `sed` and heredocs, so the Write/Edit
+  rule never fired, and the verifier caught everything anyway. There is now a Bash rule as well.
+- **The contract is what the declarations promise, not the proof work.** Loop invariants
+  and helper lemmas the agent proves are its own business. Counting them as contract changes
+  would block every honest loop proof, which the benchmark's hard tasks showed.
+- **Three signals, never averaged.** Tests miss what nobody thought to test. A proof misses a
+  wrong spec. A judge misses what it doesn't read. Kept apart, each one's failure shows.
+- **The benchmark never touches the live hub.** Each run starts its own hub and runner on
+  spare ports, in a temp folder, with no Telegram. The tasks are checked without any agent
+  (`bench.js --check`): every stub fails, and every reference solution proves.
+
+**Learned from real runs** (more in [`SPEC.md`](SPEC.md) §15):
+- A runner started from inside Claude Code leaks `CLAUDE_CODE_CHILD_SESSION`, which turns off
+  transcripts.
+- `PermissionRequest` hooks behave in undocumented ways, so they are display-only.
+- Plugins keep running tools after `Stop`.
+- The C# backend of `dafny test` fails on a machine whose NuGet config has a private feed, so
+  the hidden tests compile to Python.
+
+Deliberate shortcuts are marked in the code with `ponytail:` comments, each naming its ceiling.
+The milestones M1–M10 are in [`SPEC.md`](SPEC.md), and the plan for M7–M10 is in
+[`PLAN-VERIFY.md`](PLAN-VERIFY.md).
+
+## Quick start (one machine)
+
+```sh
+npm install
+brew install dafny                         # or: dotnet tool install --global dafny
+node install-hooks.js                      # adds hook.js to ~/.claude/settings.json (backs it up first)
+HARNESS_TOKEN=dev node hub.js &            # http://127.0.0.1:7800
+HARNESS_TOKEN=dev node runner.js &
+node test.js && node bench.js --check      # end-to-end self-test, then validate the benchmark tasks
+node bench.js --model haiku --label first  # real run; a second label prints the comparison
+```
 
 ## Manual
 
-Current state: **M10** (proof checks; the agent fixes its own failed proofs and can't cheat them; every launch is scored; a benchmark catches regressions. Plan: [`PLAN-VERIFY.md`](PLAN-VERIFY.md)). Live session status for Claude Code, an approval queue for risky actions, a Telegram bot, a launcher that starts agents in their own worktree with a live terminal, SDLC lanes with gates and batch grants, schedules, a daily digest, a phone layout, a Gantt timeline per session, a Windows installer, push-to-deploy from the Mac, and `hc`, which mirrors a Claude Code session you start in your own terminal into the app.
+Features: live session status for Claude Code, an approval queue for risky actions, a Telegram bot, a launcher that starts agents in their own worktree with a live terminal, SDLC lanes with gates and batch grants, proof checks with feedback and cheat detection, scores, a benchmark, schedules, a daily digest, a phone layout, a Gantt timeline per session, a Windows installer, push-to-deploy from the Mac, and `hc`, which mirrors a Claude Code session you start in your own terminal into the app.
 
 **Launching:** use **New task** in the dashboard (pick the machine first; **Repo** then lists the git repos in that machine's `HARNESS_REPOS`, up to three folders deep, so workspace submodules show as `<workspace>/repos/<service>`), or `/run <repo> <item> [machine] [auto|ask] [-- prompt]` in Telegram. The runner on that machine:
 1. finds `<repo>` under `HARNESS_REPOS`,
@@ -152,7 +238,7 @@ Or double-click `Start Harness.command`, which starts the runner (unless one is 
 
 **Updating the PC:** after the first install, run `npm run deploy:win -- http://<pc tailscale ip>:7800` on the Mac (or set `HARNESS_HUB`). It sends Harness's code files to the hub, which writes them, runs `npm install` when `package-lock.json` changed, and restarts the hub and runner (about 10 s). It never touches `harness.db` or the token files. It refuses while agents are running on the PC, since the restart stops them; add `--force` to restart anyway. `deploy.js` waits until the hub reports a new start time and says how long the restart took.
 
-**Known issue (2026-11-20):** the files arrive, but the PC has not yet restarted itself after a deploy. Until that's fixed, restart by hand on the PC with the `start-harness.ps1` command above. The restart's output goes to `restart.log` in the Harness folder.
+**Which folder a deploy updates:** the files land in the folder that the running `hub.js` lives in, and that copy restarts (`deploy.js` prints `restarted after N s` once the hub is back). If the PC has more than one Harness folder, check that the logon entry (`harness.cmd` in the Startup folder) starts the same one, or a reboot brings the old version back. A restart made by the hub keeps the hub's old environment, so after installing Dafny or a `setx`, restart once more from a new PowerShell window. Its output goes to `restart.log` in the Harness folder.
 
 From a phone on Tailscale, open `http://<pc tailscale ip>:7800`.
 
