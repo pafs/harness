@@ -116,7 +116,11 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(204).end(); // answer the hook immediately; never slow the agent down
     let event;
     try { event = await readBody(req); } catch { return; }
-    if (event.harness_launch && event.hook_event_name === 'Stop') launcher.refreshLanes();
+    if (event.harness_launch && event.hook_event_name === 'Stop') {
+      launcher.refreshLanes();
+      const fp = launcher.prove(event.harness_launch);
+      if (fp) event.harness_proving = fp; // the hub holds this Stop's reply until that proof is in
+    }
     const branch = await branchOf(event.cwd);
     queue.push({ machine: MACHINE, ts: Date.now(), branch, event });
     if (queue.length > MAX_QUEUE) queue.shift();

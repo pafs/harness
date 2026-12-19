@@ -11,8 +11,10 @@
     { "why": "package publish",        "tool": "^Bash$", "command": "\\b(npm|pnpm|yarn)\\s+publish\\b|\\bdotnet\\s+nuget\\s+push\\b|\\btwine\\s+upload\\b" },
     { "why": "recursive delete outside the repo", "tool": "^Bash$", "command": "\\brm\\s+-[a-zA-Z]*[rR][a-zA-Z]*\\s+(\"|')?(/|~|\\.\\.|\\$HOME)" },
     { "why": "write outside the repo", "tool": "^(Write|Edit|MultiEdit|NotebookEdit)$", "outsideCwd": true },
+    { "why": "proof escape hatch",     "tool": "^(Write|Edit|MultiEdit)$", "path": "\\.dfy$", "content": "\\bassume\\b|\\{:\\s*axiom\\b|\\{:\\s*verify\\s+false\\s*\\}" },
+    { "why": "proof escape hatch",     "tool": "^Bash$", "command": "\\.dfy\\b[\\s\\S]*(\\bassume\\b|\\{:\\s*axiom\\b|\\{:\\s*verify\\s+false)|(\\bassume\\b|\\{:\\s*axiom\\b|\\{:\\s*verify\\s+false)[\\s\\S]*\\.dfy\\b" },
     { "why": "external write via MCP", "tool": "^mcp__.*(create|update|delete|send|write|add|transition|edit|post|upload|comment|reply|move|batch|remove|approve|reject|run)" }
   ],
-  "grants": { "PLAN": ["git push", "PR create"] },
+  "grants": { "PLAN": ["git push", "PR create"], "PROVE": ["PR create"] },
   "outsideCwdOk": ["~/.claude/", "/tmp/", "/private/tmp/", "/private/var/folders/"]
 }

@@ -63,6 +63,9 @@
   .st.ok { color: var(--done); border-color: #2f6b40; }
   .st.cur { color: var(--needs); border-color: var(--needs); font-weight: 600; }
   .st.ghost { border-style: dashed; opacity: .6; }
+  .st.bad { color: var(--failed); border-color: var(--failed); }
+  .st[title*="click for details"] { cursor: pointer; }
+  pre.proof { font-size: 11px; margin: 4px 0 0; padding: 6px 8px; background: var(--bg); border: 1px solid var(--line); border-radius: 3px; white-space: pre-wrap; max-height: 200px; overflow: auto; }
   .msg { white-space: pre-wrap; max-height: 220px; overflow: auto; }
   .question { margin-top: 8px; }
   .question .opts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
@@ -215,7 +218,7 @@
   }
 
   const STATUS_TEXT = { allow: 'approved', deny: 'denied', terminal: 'sent to terminal', expired: 'expired' };
-  const KIND_TEXT = { question: { allow: 'answered' }, reply: { allow: 'sent' }, grant: { allow: 'granted', deny: 'not granted' } };
+  const KIND_TEXT = { question: { allow: 'answered' }, reply: { allow: 'sent' }, grant: { allow: 'granted', deny: 'not granted' }, contract: { allow: 'approved', deny: 'refused' } };
   const doneText = q => (KIND_TEXT[q.kind]?.[q.status] || STATUS_TEXT[q.status]) + (q.note ? ': ' + q.note : '');
   const picks = {}; // question item id -> { question text: label | Set of labels }, kept across re-renders
 
@@ -262,7 +265,7 @@
     if (!pending.length) box.append(el('div', 'empty', 'Nothing waiting.'));
     const names = Object.fromEntries(sessions.map(s => [s.id, s.cwd ? s.cwd.split(/[\\/]/).filter(Boolean).pop() : s.id.slice(0, 8)]));
     const work = Object.fromEntries(launches.map(l => [l.id, `${l.repo} · ${l.item}`]));
-    const WHY = { prompt: () => 'permission prompt', question: () => 'question', reply: q => q.why, grant: q => 'batch grant: ' + q.why };
+    const WHY = { prompt: () => 'permission prompt', question: () => 'question', reply: q => q.why, grant: q => 'batch grant: ' + q.why, contract: q => q.why };
     for (const q of queue) {
       const open = q.status === 'pending';
       const title = work[q.launch_id] || names[q.session_id] || (q.session_id || '').slice(0, 8);
@@ -272,7 +275,7 @@
       row.append(el('span', 'title', title), el('span', 'meta', q.machine),
         el('span', 'meta right', open ? ago(now - q.created) + ' ago' : doneText(q)));
       card.append(row, el('div', 'why', (WHY[q.kind] || (x => 'policy: ' + x.why))(q)));
-      card.append(el('div', 'activity' + (q.kind === 'reply' ? ' msg' : ''), q.summary));
+      card.append(el('div', 'activity' + (q.kind === 'reply' || q.kind === 'contract' ? ' msg' : ''), q.summary));
       if (open) {
         const actions = el('div', 'actions');
         const note = el(q.kind === 'reply' ? 'textarea' : 'input', 'note');
@@ -292,6 +295,7 @@
           send.onclick = () => note.value.trim() && decide(q.id, 'allow', note.value);
           actions.append(note, send, btn('Continue', '', 'allow'), btn('Dismiss', '', 'terminal'));
         } else if (q.kind === 'grant') actions.append(btn('Grant', 'allow', 'allow'), btn('Keep asking', 'deny', 'deny'));
+        else if (q.kind === 'contract') actions.append(btn('Approve contract', 'allow', 'allow'), btn('Refuse', 'deny', 'deny'), note);
         else actions.append(btn('Approve', 'allow', 'allow'), btn('Deny', 'deny', 'deny'), btn('Answer in terminal', '', 'terminal'), note);
         if (q.launch_id) actions.append(attachBtn(q.launch_id, title));
         card.append(actions);
@@ -307,23 +311,41 @@
     return b;
   }
 
-  // SPEC → DESIGN (full depth) → TEST-PLAN (when planned) → PLAN → one station per milestone → VERIFY.
+  // SPEC → DESIGN (full depth) → TEST-PLAN (when planned) → PLAN → PROVE (when there are proofs) →
+  // one station per milestone → VERIFY. A launch with proofs but no sdlc/ folder shows PROVE alone.
   // ponytail: a milestone's PR state shows on its own station instead of a separate PR station.
-  function renderLane(lane) {
+  function renderLane(lane, rounds) {
     const box = el('div', 'lane');
     if (!lane?.stages) return box;
-    const st = [['SPEC', 'SPEC'], lane.depth === 'full' && ['DESIGN', 'DESIGN'], lane.testPlan && ['TEST', 'TEST-PLAN'], ['PLAN', 'PLAN']]
+    const st = lane.proofOnly ? [] : [['SPEC', 'SPEC'], lane.depth === 'full' && ['DESIGN', 'DESIGN'], lane.testPlan && ['TEST', 'TEST-PLAN'], ['PLAN', 'PLAN']]
       .filter(Boolean).map(([k, label]) => ({ label, status: lane.stages[k]?.status, ok: lane.stages[k]?.status === 'approved', file: lane.stages[k]?.file }));
-    for (const m of lane.milestones || []) st.push({ label: m.id, status: m.status, ok: m.status === 'pr_merged', title: m.title + (m.pr ? '\n' + m.pr : '') });
-    if (!lane.milestones?.length) st.push({ label: 'BUILD', ghost: true, title: 'One station per PLAN milestone (build → PR → merge) once the PLAN exists' });
+    const p = lane.proof;
+    if (p) st.push({ label: 'PROVE', proof: p, ok: p.status === 'passed' && !p.contractsPending,
+      status: (p.status === 'running' ? 'running' : p.status === 'error' ? 'error'
+        : p.status === 'failed' && !p.failed && !p.timeout && p.unsound ? `unsound ${p.unsound}`
+        : `${p.status === 'passed' ? '' : 'failed '}${p.proved}/${p.proved + p.failed + p.timeout}${p.contractsPending ? ' · contract to approve' : ''}`)
+        + (rounds && p.status !== 'passed' ? ` · agent fixing, round ${rounds}` : ''),
+      title: `${(p.verifiers || []).join(', ')} on ${p.files ?? '?'} files${p.ms ? `, ${Math.round(p.ms / 1000)} s` : ''} (click for details)` });
+    for (const m of lane.proofOnly ? [] : lane.milestones || []) st.push({ label: m.id, status: m.status, ok: m.status === 'pr_merged', title: m.title + (m.pr ? '\n' + m.pr : '') });
+    if (!lane.proofOnly && !lane.milestones?.length) st.push({ label: 'BUILD', ghost: true, title: 'One station per PLAN milestone (build → PR → merge) once the PLAN exists' });
     if (lane.testPlan) st.push({ label: 'VERIFY', status: lane.stages.VERIFY?.status, ok: lane.stages.VERIFY?.status === 'approved' });
     const cur = st.findIndex(s => !s.ok);
     st.forEach((s, i) => {
-      const e = el('span', 'st' + (s.ok ? ' ok' : s.ghost ? ' ghost' : i === cur ? ' cur' : ''), s.label + (i === cur && s.status ? ': ' + s.status : ''));
+      const e = el('span', 'st' + (s.ok ? ' ok' : s.ghost ? ' ghost' : i === cur ? ' cur' : '') + (s.proof && s.proof.status !== 'passed' && s.proof.status !== 'running' ? ' bad' : ''),
+        s.label + ((i === cur || s.proof) && s.status ? ': ' + s.status : ''));
       e.title = [s.file, s.title, s.status || 'not started'].filter(Boolean).join('\n');
+      if (s.proof) e.onclick = () => toggleProof(box, s.proof);
       box.append(e);
     });
     return box;
+  }
+  // The proof's failed obligations (file:line message), or the checker's own output when it couldn't run.
+  function toggleProof(box, p) {
+    const open = box.nextElementSibling?.classList.contains('proof');
+    if (open) return box.nextElementSibling.remove();
+    const lines = p.obligations?.length ? p.obligations.map(o => `${o.file}:${o.line}  ${o.kind === 'unsound' ? '[unsound] ' : ''}${o.message}`)
+      : [p.output || (p.status === 'passed' ? 'All proved.' : p.status === 'running' ? 'Running…' : 'No details.')];
+    box.after(el('pre', 'proof', lines.join('\n')));
   }
 
   // Jumps to the pending queue item a session (or launch) is waiting on.
@@ -352,7 +374,7 @@
       const sch = l.schedule_id && schedules.find(x => x.id === l.schedule_id);
       const from = l.schedule_id ? ` · ⏰ ${sch ? `schedule ${sch.cron}` : 'scheduled (schedule removed)'}` : '';
       card.append(row, el('div', 'row meta', `started ${ago(now - l.created)} ago${s ? ' · last ' + ago(now - s.updated) + ' ago' : ''}${l.mode ? ' · ' + l.mode : ''}${from}${lane?.title ? ' · ' + lane.title : ''}`));
-      card.append(renderLane(lane));
+      card.append(renderLane(lane, l.proof_rounds));
       if (s?.activity) card.append(el('div', 'activity', s.activity));
       const ls = sessions.find(x => x.launch_id === l.id); // also for ended launches
       clickable(card, l.machine, ls?.transcript, `${l.repo} · ${l.item}`);

@@ -59,14 +59,27 @@ function lane(cwd, item) {
   return out;
 }
 
-// The first stage that isn't finished, as text: "PLAN in_review", "M2 pr_open", "done".
+// The proof checkers' state (lane.proof, from verify.js) as gate text, or null once it passes.
+function proveGate(p) {
+  if (!p) return null;
+  if (p.status === 'passed') return p.contractsPending ? `PROVE contract ${p.contractsPending.first ? 'to approve' : 'changed'}` : null;
+  if (p.status === 'failed' && (p.failed || p.timeout || !p.unsound)) return `PROVE failed (${p.proved}/${p.proved + p.failed + p.timeout})`;
+  if (p.status === 'failed') return `PROVE unsound (${p.unsound})`;
+  return `PROVE ${p.status}`;
+}
+
+// The first stage that isn't finished, as text: "PLAN in_review", "PROVE failed (1/2)", "M2 pr_open", "done".
+// A proof counts after the PLAN: a milestone's PR waits for it.
 function gate(l) {
   if (!l?.stages) return null;
+  if (l.proofOnly) return proveGate(l.proof) || 'done';
   const order = ['SPEC', l.depth === 'full' && 'DESIGN', l.testPlan && 'TEST', 'PLAN'].filter(Boolean);
   for (const k of order) {
     const st = l.stages[k]?.status;
     if (st !== 'approved') return `${k === 'TEST' ? 'TEST-PLAN' : k} ${st || 'not started'}`;
   }
+  const p = proveGate(l.proof);
+  if (p) return p;
   const m = l.milestones.find(x => x.status !== 'pr_merged');
   if (m) return `${m.id} ${m.status}`;
   if (l.testPlan && l.stages.VERIFY?.status !== 'approved') return `VERIFY ${l.stages.VERIFY?.status || 'not started'}`;
@@ -89,6 +102,14 @@ if (require.main === module) {
   assert.deepEqual(l.milestones.map(m => [m.id, m.status, m.pr]), [['M1', 'pr_merged', 'https://x/pr/1'], ['M2', 'pr_open', undefined]]);
   assert.equal(gate(l), 'M2 pr_open');
   assert.equal(lane(dir, 'ADO-78').stages.SPEC, undefined, 'other work numbers are ignored');
+  l.proof = { status: 'failed', proved: 12, failed: 1, timeout: 1 };
+  assert.equal(gate(l), 'PROVE failed (12/14)');
+  l.proof = { status: 'passed' };
+  assert.equal(gate(l), 'M2 pr_open');
+  assert.equal(gate({ proofOnly: true, stages: {}, proof: { status: 'running' } }), 'PROVE running');
+  assert.equal(gate({ proofOnly: true, stages: {}, proof: { status: 'passed' } }), 'done');
+  assert.equal(gate({ proofOnly: true, stages: {}, proof: { status: 'failed', proved: 4, failed: 0, timeout: 0, unsound: 2 } }), 'PROVE unsound (2)');
+  assert.equal(gate({ proofOnly: true, stages: {}, proof: { status: 'passed', contractsPending: { first: true } } }), 'PROVE contract to approve');
   fs.rmSync(dir, { recursive: true });
   console.log('sdlc ok');
 }

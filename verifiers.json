@@ -1,0 +1,20 @@
+{
+  "tests": "\\b(dafny\\s+test|npm\\s+(run\\s+)?test|node\\s+test\\.js|pytest|dotnet\\s+test|go\\s+test|cargo\\s+test)\\b",
+  "verifiers": [
+    {
+      "name": "dafny",
+      "files": [".dfy"],
+      "command": ["dafny", "verify", "--resource-limit", "10000000", "--warn-contradictory-assumptions", "{files}"],
+      "summary": "verifier finished with .*",
+      "proved": "(\\d+) verified",
+      "failed": "(\\d+) errors?",
+      "timeout": "(\\d+) (?:out of resource|time outs?)",
+      "error": "^(.+?)\\((\\d+),\\d+\\): Error: (.+)$",
+      "unsound": "^(.+?)\\((\\d+),\\d+\\): Warning: (.*(?:contradictory assumptions|assume statement|\\{:verify false\\}|bodyless).*)$",
+      "audit": ["dafny", "audit", "{files}"],
+      "auditFinding": "^(.+?)\\((\\d+),\\d+\\): Warning: (\\w+: .+)$",
+      "contracts": "dafny",
+      "maxMs": 300000
+    }
+  ]
+}
