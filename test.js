@@ -977,6 +977,11 @@ async function waitUp(url) {
   assert.equal(JSON.parse(read(macMirror, 'hub', 'config.json')).token, 'secret');
   assert.ok(fs.statSync(path.join(macMirror, 'hub', 'harness.db')).size > 0, 'a copy of the hub database');
 
+  // A path recorded by an earlier copy that is never copied now (as plugins/ became) is left on the standby.
+  const plug = path.join(macClaude, 'plugins', 'installed_plugins.json'), cj = path.join(macMirror, 'copied.json');
+  fs.mkdirSync(path.dirname(plug), { recursive: true });
+  fs.writeFileSync(plug, 'mac plugins');
+  fs.writeFileSync(cj, JSON.stringify({ ...JSON.parse(read(cj)), 'claude:plugins/installed_plugins.json': { sha: 'x', size: 1, mtime: 1 } }));
   fs.writeFileSync(path.join(wiki, 'page.md'), 'v2');
   fs.writeFileSync(path.join(macDemo, '.env'), 'edited on the standby');
   mr = await mc('now');
@@ -984,6 +989,8 @@ async function waitUp(url) {
   assert.equal(read(macRepos, 'wiki', 'page.md'), 'v2');
   assert.equal(read(macDemo, '.env'), 'A=1');
   assert.equal(read(macMirror, 'trash', today, 'projects', 'demo', '.env'), 'edited on the standby', 'a replaced file goes to the trash');
+  assert.equal(read(plug), 'mac plugins', "a path that is never copied any more stays where it is");
+  assert.equal(mr.removed, 0);
   const guard = execFileSync(process.execPath, ['-e', `console.log(require('./policy').check({ tool_name: 'Edit', cwd: ${JSON.stringify(macDemo)},
     tool_input: { file_path: ${JSON.stringify(path.join(macDemo, '.env'))} } }))`], { cwd: __dirname, env: standbyEnv }).toString();
   assert.match(guard, /standby copy: test-mac is primary/, 'a Write to a copied path on the standby is asked');
