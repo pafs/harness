@@ -832,6 +832,29 @@ async function waitUp(url) {
   await until(async () => /GOT "hello agent"[\s\S]*GOT "\\r"/.test((await hcRun('capture', 'S-14')).out), 'hc send --submit reaches the agent, then Enter');
   await api(`/api/launch/${S.id}/kill`, 'POST');
 
+  // --- M16: status for any program, from what it prints ---
+  const seenSt = [], feed = require('./launcher').progStatus(st => seenSt.push(st));
+  feed('compiling...\n'); feed('\x1b]0;make: building\x07');
+  assert.deepEqual(seenSt.at(-1), { state: 'working', text: null, title: 'make: building' }, 'OSC 0 sets the title');
+  feed('done\x07');
+  assert.equal(seenSt.at(-1).state, 'waiting', 'a bell: waiting');
+  feed('more output\n');
+  assert.equal(seenSt.at(-1).state, 'working', 'printing again: working');
+  feed('\x1b]9;tests'); feed(' done\x07');
+  assert.deepEqual([seenSt.at(-1).state, seenSt.at(-1).text], ['waiting', 'tests done'], 'OSC 9, split across chunks');
+  feed('x\n'); feed('\x1b]9;4;1;50\x07');
+  assert.equal(seenSt.at(-1).state, 'working', 'OSC 9;4 is a progress bar, not a notification');
+  feed('\x1b]777;notify;Build;finished\x1b\\');
+  assert.equal(seenSt.at(-1).text, 'Build: finished', 'OSC 777');
+  await hcRun('run', '--label', 'bell', '--', 'sh', '-c', "printf 'built\\a'; sleep 20");
+  await until(async () => (await snap()).launches.find(x => x.item === 'bell')?.prog_state === 'waiting', 'a command that rings the bell shows as waiting');
+  await hcRun('run', '--label', 'notify', '--', 'sh', '-c', "printf '\\033]0;my build\\007\\033]9;tests done\\007'; sleep 20");
+  await until(async () => (await snap()).launches.find(x => x.item === 'notify')?.prog_text === 'tests done', 'OSC 9 text on the board');
+  assert.equal((await snap()).launches.find(x => x.item === 'notify').prog_title, 'my build');
+  const three = (await snap()).launches.find(x => x.item === 'three');
+  assert.deepEqual([three.status, three.code], ['failed', 3], 'one that exits shows as done with its code');
+  for (const lbl of ['bell', 'notify']) await hcRun('key', lbl, 'ctrl+c');
+
   // --- M15: agents drive agents, under policy ---
   const agentTok = id => `a.${id}.${require('node:crypto').createHmac('sha256', 'secret').update(id).digest('hex').slice(0, 32)}`;
   const asAgent = (id, p, method = 'GET', b) => fetch(hub + p, { method, headers: { authorization: `Bearer ${agentTok(id)}` }, body: b && JSON.stringify(b) });

@@ -264,6 +264,8 @@ If the PC is unreachable for 10 minutes the Mac shows a notification. `hc takeov
 
 A label is unique among running commands, so `hc wait tests` works. Commands show on the board like agents but get no score and no Telegram ping.
 
+**Status for any program and a split view (M16):** a command's card shows what it printed: a terminal bell, or an OSC 9 / OSC 777 notification, turns it to waiting (orange, with the notification's text); printing again turns it back to working; an OSC 0 / 2 title shows on the card; and exiting shows it as done with its code. `hc events` prints these as `activity` lines. In the terminal view, **Split** shows 1, 2 or 4 terminals side by side, each with a picker of the running launches; the layout and the panes are kept per browser, and the key bar types into the focused pane. Phones get one pane.
+
 **Agents drive agents (M15):** a launched agent can start another agent or a command, wait for it and read its result, through `hc` (`node "$HARNESS_HC" …`; the `skills/harness-hc` skill teaches Claude the commands: link it into `~/.claude/skills/` on each machine). It can't get past the queue, the limits or a proof:
 - Each launched agent gets its own hub token (`HARNESS_TOKEN` in its environment), good only while that launch runs. The hub refuses it for deciding queue items (its own or a child's), updating Harness, schedules, the standby copy and typing in `/term`. Reading the hub's token files asks, always.
 - An agent's `hc run` or `hc new` is a policy `ask` rule (`start an agent or command`), so it waits in the queue unless you add it to a stage grant in `policy.json`.

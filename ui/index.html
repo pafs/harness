@@ -60,7 +60,14 @@
   #launchError { color: var(--failed); font-size: 12px; min-height: 1em; }
   #term { display: none; position: fixed; inset: 0; z-index: 10; background: var(--bg); flex-direction: column; }
   #term .bar { display: flex; gap: 12px; align-items: center; padding: 8px 16px; border-bottom: 1px solid var(--line); background: var(--panel); }
-  #termBox { flex: 1; min-height: 0; padding: 4px 8px; }
+  #termBox { flex: 1; min-height: 0; padding: 4px 8px; display: grid; gap: 6px; grid-template: 1fr / 1fr; }
+  #termBox.n2 { grid-template: 1fr / 1fr 1fr; }
+  #termBox.n4 { grid-template: 1fr 1fr / 1fr 1fr; }
+  .pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; border: 1px solid transparent; border-radius: 4px; }
+  #termBox.n2 .pane, #termBox.n4 .pane { border-color: var(--line); }
+  .pane.focus { border-color: var(--running) !important; }
+  .pane > select { font: inherit; font-size: 11px; padding: 2px 6px; background: var(--panel); color: var(--text); border: 0; border-bottom: 1px solid var(--line); }
+  .pane > .tbody { flex: 1; min-height: 0; }
   #keys { display: none; gap: 6px; padding: 6px 8px; border-top: 1px solid var(--line); background: var(--panel); overflow-x: auto; }
   #keys button { flex: 1 0 auto; font-family: ui-monospace, Menlo, monospace; }
   #keys button.on { border-color: var(--running); color: var(--running); }
@@ -170,6 +177,7 @@
     .card { padding: 12px; }
     .st { font-size: 13px; padding: 3px 8px; }
     #keys { display: flex; }
+    #termSplit { display: none; }
   }
 </style>
 </head>
@@ -197,7 +205,7 @@
     <div class="actions"><button class="allow">Launch</button><button type="button" id="launchCancel">Cancel</button></div>
   </form>
 </dialog>
-<div id="term"><div class="bar"><strong id="termTitle"></strong><span class="meta" id="termMode"></span><button class="right" id="termClose" title="The agent keeps running">Hide terminal</button></div><div id="termBox"></div><div id="keys"></div></div>
+<div id="term"><div class="bar"><strong id="termTitle"></strong><span class="meta" id="termMode"></span><label class="meta right" id="termSplit">Split <select id="termLayout"><option>1</option><option>2</option><option>4</option></select></label><button id="termClose" title="The agents keep running">Hide terminal</button></div><div id="termBox"></div><div id="keys"></div></div>
 <div id="tl"><div class="bar"><strong id="tlTitle"></strong><span class="meta" id="tlMeta"></span>
   <span class="legend right"><span><i style="background:#2f6fd0"></i>Claude working</span><span><i style="background:var(--needs)"></i>waiting on you</span><span><i style="background:#7a5bc7"></i>sub-agent</span><span><i style="width:0;border-left:2px dashed var(--done);border-radius:0"></i>approved / PR</span><span><i style="background:repeating-linear-gradient(135deg, var(--bg) 0 3px, #2a313c 3px 5px)"></i>idle (folded)</span></span>
   <label class="meta"><input type="checkbox" id="tlGaps" checked> fold idle gaps</label>
@@ -384,7 +392,8 @@
     for (const l of launches) {
       const s = l.status === 'running' && sessions.find(x => x.launch_id === l.id); // sessions are newest first
       const item = queue.find(q => q.status === 'pending' && q.launch_id === l.id);
-      const st = s ? (item ? 'needs_input' : s.status) : null;
+      // A plain command (M16) has no session: what it printed says whether it waits for me.
+      const st = s ? (item ? 'needs_input' : s.status) : l.mode === 'command' && l.status === 'running' ? (l.prog_state === 'waiting' ? 'needs_input' : 'running') : null;
       const card = el('div', 'card');
       card.style.setProperty('--c', st ? color(st) : `var(--${LAUNCH_C[l.status] || 'idle'})`);
       const row = el('div', 'row');
@@ -403,6 +412,7 @@
       card.append(renderLane(lane, l.proof_rounds));
       if (l.score) card.append(scoreBadge(l.score));
       if (s?.activity) card.append(el('div', 'activity', s.activity));
+      if (l.mode === 'command') card.append(el('div', 'activity', [l.prog_title, l.prog_state === 'waiting' && l.status === 'running' ? `waiting: ${l.prog_text || 'bell'}` : null, l.prompt].filter(Boolean).join(' · ')));
       const ls = sessions.find(x => x.launch_id === l.id); // also for ended launches
       clickable(card, l.machine, ls?.transcript, `${l.repo} · ${l.item}`);
       if (grants.length) card.append(el('div', 'meta', 'granted: ' + grants.map(g => `${g.rules.join(', ')} (${g.stage === 'TEST' ? 'TEST-PLAN' : g.stage})`).join('; ')));
@@ -445,7 +455,10 @@
   }
 
   let lastMachines = [], lastDefault = null;
+  let lastLaunches = [], panes = [], focused = 0; // the split view's panes and their launch pickers
   function render({ machines, sessions, queue, launches, schedules, defaultMachine, now }) {
+    lastLaunches = launches || [];
+    if (panes.length > 1) fillPicks();
     lastMachines = machines;
     lastDefault = defaultMachine;
     renderQueue(queue || [], sessions, now, launches || []);
@@ -590,7 +603,7 @@
   // --- Terminal ---
   // The hub sizes the agent's terminal to the viewer that typed last, so watching doesn't shrink it.
   // Phones get a key bar for what a soft keyboard lacks; Ctrl applies to the next key typed.
-  let closeTerm = null, termSend = null, ctrl = false;
+  let termSend = null, ctrl = false;
   const KEYS = { Esc: '\x1b', Tab: '\t', Ctrl: null, '↑': '\x1b[A', '↓': '\x1b[B', '←': '\x1b[D', '→': '\x1b[C', Enter: '\r' };
   const keyBar = document.getElementById('keys');
   for (const k in KEYS) keyBar.append(Object.assign(document.createElement('button'), { textContent: k }));
@@ -602,18 +615,26 @@
     if (b.textContent === 'Ctrl') setCtrl(!ctrl);
     else termSend?.(KEYS[b.textContent]);
   };
-  function attach(id, title) {
-    closeTerm?.();
-    const box = document.getElementById('term');
-    box.style.display = 'flex';
-    document.body.classList.add('overlay');
-    document.getElementById('termTitle').textContent = title;
-    document.getElementById('termMode').textContent = 'live: typing goes to the agent';
+  // Split view (M16): 1, 2 or 4 terminals side by side, each on any running launch. The layout and what
+  // each pane shows are kept per browser. Phones get one pane. The key bar types into the focused pane.
+  const termBox = document.getElementById('termBox'), termEl = document.getElementById('term'), layoutSel = document.getElementById('termLayout');
+  const coarse = matchMedia('(pointer: coarse)').matches;
+  termSend = data => panes[focused]?.send?.(data);
+  const splitSaved = () => { try { return JSON.parse(localStorage.getItem('harness-split')) || {}; } catch { return {}; } };
+  const splitKeep = () => { try { localStorage.setItem('harness-split', JSON.stringify({ n: panes.length, ids: panes.map(p => p.id) })); } catch {} };
+  const live = l => l.status === 'running' || l.status === 'starting';
+  const fitAll = () => panes.forEach(p => p.fit?.());
+  function mount(p, id) {
+    p.close?.();
+    Object.assign(p, { id: id || null, close: null, send: null, fit: null, term: null });
+    p.body.textContent = '';
+    p.sel.value = id || '';
+    if (!id) return;
     const term = new Terminal({ fontSize: 12, cursorBlink: true, scrollback: 5000,
       fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', theme: { background: '#0e1014' } });
     const fit = new FitAddon.FitAddon();
     term.loadAddon(fit);
-    term.open(document.getElementById('termBox'));
+    term.open(p.body);
     fit.fit();
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
     const ws = new WebSocket(`${proto}://${location.host}/term?id=${encodeURIComponent(id)}&token=${encodeURIComponent(token)}`);
@@ -621,21 +642,68 @@
     ws.onopen = sendSize; // a resize also makes Claude redraw its screen
     ws.onmessage = ev => term.write(ev.data);
     ws.onclose = ev => term.write(`\r\n\x1b[2m[disconnected${ev.reason ? ': ' + ev.reason : ''}]\x1b[0m\r\n`);
-    termSend = data => ws.readyState === 1 && ws.send(JSON.stringify({ t: 'input', data }));
+    p.send = data => ws.readyState === 1 && ws.send(JSON.stringify({ t: 'input', data }));
     term.onData(data => {
       if (ctrl && data.length === 1) { data = String.fromCharCode(data.toUpperCase().charCodeAt(0) & 0x1f); setCtrl(false); }
-      termSend(data);
+      p.send(data);
     });
-    const onResize = () => { fit.fit(); sendSize(); };
-    addEventListener('resize', onResize);
-    term.focus();
-    closeTerm = () => {
-      ws.onclose = null; ws.close(); term.dispose(); removeEventListener('resize', onResize);
-      box.style.display = 'none'; closeTerm = termSend = null; setCtrl(false);
-      document.body.classList.remove('overlay');
-    };
+    term.textarea?.addEventListener('focus', () => focusPane(p));
+    Object.assign(p, { term, fit: () => { fit.fit(); sendSize(); }, close: () => { ws.onclose = null; ws.close(); term.dispose(); } });
   }
-  document.getElementById('termClose').onclick = () => closeTerm?.();
+  function focusPane(p) {
+    focused = Math.max(0, panes.indexOf(p));
+    for (const x of panes) x.el.classList.toggle('focus', x === p && panes.length > 1);
+    const l = lastLaunches.find(x => x.id === p.id);
+    document.getElementById('termTitle').textContent = l ? `${l.repo} · ${l.item}` : '';
+  }
+  function fillPicks() {
+    for (const p of panes) {
+      p.sel.textContent = '';
+      p.sel.append(new Option('— pick a launch —', ''));
+      for (const l of lastLaunches.filter(x => live(x) || x.id === p.id)) p.sel.append(new Option(`${l.repo} · ${l.item} (${l.machine})`, l.id));
+      p.sel.value = p.id || '';
+    }
+  }
+  function layout(n, ids) {
+    panes.forEach(p => p.close?.());
+    termBox.textContent = '';
+    termBox.className = `n${n}`;
+    panes = Array.from({ length: n }, () => {
+      const p = { el: el('div', 'pane'), sel: document.createElement('select'), body: el('div', 'tbody') };
+      p.sel.onchange = () => { mount(p, p.sel.value); splitKeep(); focusPane(p); };
+      p.el.addEventListener('pointerdown', () => focusPane(p));
+      if (n > 1) p.el.append(p.sel);
+      p.el.append(p.body);
+      termBox.append(p.el);
+      return p;
+    });
+    fillPicks();
+    panes.forEach((p, i) => mount(p, ids[i]));
+    focusPane(panes[0]);
+    splitKeep();
+    requestAnimationFrame(fitAll);
+  }
+  function attach(id, title) {
+    termEl.style.display = 'flex';
+    document.body.classList.add('overlay');
+    document.getElementById('termMode').textContent = 'live: typing goes to the agent';
+    const s = splitSaved(), n = coarse ? 1 : [1, 2, 4].includes(s.n) ? s.n : 1;
+    layoutSel.value = String(n);
+    const others = (s.ids || []).filter(x => x && x !== id && lastLaunches.some(l => l.id === x && live(l)));
+    layout(n, [id, ...others]);
+    document.getElementById('termTitle').textContent = title;
+    panes[0].term?.focus();
+  }
+  layoutSel.onchange = () => layout(Number(layoutSel.value), panes.map(p => p.id));
+  addEventListener('resize', () => termEl.style.display === 'flex' && fitAll());
+  document.getElementById('termClose').onclick = () => {
+    panes.forEach(p => p.close?.());
+    panes = [];
+    termBox.textContent = '';
+    termEl.style.display = 'none';
+    document.body.classList.remove('overlay');
+    setCtrl(false);
+  };
 
   // --- Session timeline (Gantt): the main agent's turns, every sub-agent, stages, approvals, waits on me ---
   const tlState = { data: null, zoom: 1, open: null, timer: null };

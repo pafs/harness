@@ -216,6 +216,33 @@ function judge({ cwd, task, model }) {
   }));
 }
 
+// Status from what a program prints (M16): a bell or an OSC 9 / 777 notification means it waits for me,
+// printing again means it works; OSC 0 / 2 is its title. Returns a function to feed its output, which
+// calls report({ state, text, title }) on each change. OSC 9;4 (a progress bar, ConEmu) is not a notification.
+function progStatus(report) {
+  let tail = '', cur = { state: 'working', text: null, title: null };
+  const set = next => {
+    const n = { ...cur, ...next };
+    if (n.state !== cur.state || n.text !== cur.text || n.title !== cur.title) { cur = n; report(n); }
+  };
+  return data => {
+    let s = tail + data;
+    tail = '';
+    const open = s.lastIndexOf('\x1b]');
+    if (open >= 0 && !/\x07|\x1b\\/.test(s.slice(open))) { tail = s.slice(open, open + 1024); s = s.slice(0, open); } // split across chunks
+    let note = null, title = cur.title;
+    const rest = s.replace(/\x1b\](\d+);([^\x07\x1b]*)(?:\x07|\x1b\\)/g, (_, n, body) => {
+      if (n === '0' || n === '2') title = body.slice(0, 200);
+      else if (n === '9' && !/^4;/.test(body)) note = body.slice(0, 300);
+      else if (n === '777') { const [, t = '', b = ''] = body.split(';'); note = [t, b].filter(Boolean).join(': ').slice(0, 300) || 'notification'; }
+      return '';
+    });
+    if (note != null || rest.includes('\x07')) return set({ state: 'waiting', text: note || 'bell', title });
+    const printed = rest.replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]|\x1b[()][A-Z0-9]|\x1b[=>]/g, '').trim();
+    set(printed && cur.state === 'waiting' ? { state: 'working', text: null, title } : { title });
+  };
+}
+
 const api = { reportLanes() {}, verify() { return false; } }; // filled in by start()
 
 // hub: a function, since a takeover (M13) moves the runner to this machine's own hub.
@@ -292,7 +319,8 @@ function start({ hub, token, machine }) {
     const env = agentEnv(id);
     const p = spawnPty(id, command[0], command.slice(1), { name: 'xterm-256color', cols, rows, cwd, env }, { kind: 'command', cwd, item });
     ptys.set(id, p);
-    p.onData(data => out(id, data));
+    const status = progStatus(st => send({ t: 'activity', id, ...st }));
+    p.onData(data => { out(id, data); status(data); });
     p.onExit(({ exitCode }) => { ended(id); send({ t: 'exit', id, code: exitCode }); });
     send({ t: 'launched', id, cwd, branch: null });
   }
@@ -472,4 +500,4 @@ const here = opts => api.here(opts);
 const prove = id => api.verify(id);
 const reconnect = () => api.reconnect?.();
 
-module.exports = { start, resolveRepo, refreshLanes, listRepos, worktree, here, prove, reconnect };
+module.exports = { start, resolveRepo, refreshLanes, listRepos, worktree, here, prove, reconnect, progStatus };

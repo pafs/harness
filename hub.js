@@ -54,7 +54,8 @@ for (const sql of ['ALTER TABLE queue ADD COLUMN tg_msg INTEGER', 'ALTER TABLE q
   'ALTER TABLE launches ADD COLUMN model TEXT', 'ALTER TABLE launches ADD COLUMN cheats INTEGER',
   'ALTER TABLE launches ADD COLUMN feedback_total INTEGER', 'ALTER TABLE launches ADD COLUMN proof_log TEXT', 'ALTER TABLE launches ADD COLUMN cheat_log TEXT',
   'ALTER TABLE scores ADD COLUMN test_cmd TEXT', 'ALTER TABLE launches ADD COLUMN resumed INTEGER', 'ALTER TABLE launches ADD COLUMN parent TEXT',
-  'ALTER TABLE launches ADD COLUMN send_log TEXT', 'ALTER TABLE scores ADD COLUMN children INTEGER']) try { db.exec(sql); } catch {} // columns added after M2
+  'ALTER TABLE launches ADD COLUMN send_log TEXT', 'ALTER TABLE scores ADD COLUMN children INTEGER',
+  'ALTER TABLE launches ADD COLUMN prog_state TEXT', 'ALTER TABLE launches ADD COLUMN prog_text TEXT', 'ALTER TABLE launches ADD COLUMN prog_title TEXT']) try { db.exec(sql); } catch {} // columns added after M2
 const DONE_MS = Number(process.env.HARNESS_TG_DONE_MIN || 2) * 60_000; // ping when a turn this long finishes
 // A failed proof goes back to the agent this many times before it waits for me (0: always wait for me).
 const PROVE_ROUNDS = Number(process.env.HARNESS_PROVE_ROUNDS ?? 3);
@@ -758,6 +759,11 @@ function onRunner(ws, machine) {
       for (const v of viewers.get(l.id) || []) v.send(m.data);
     } else if (m.t === 'launched') {
       setLaunch(l.id, { status: 'running', cwd: String(m.cwd || ''), branch: String(m.branch || '') });
+      changed();
+    } else if (m.t === 'activity' && l.mode === 'command') { // M16: a bell, a notification or a title
+      setLaunch(l.id, { prog_state: m.state === 'waiting' ? 'waiting' : 'working', prog_text: m.text ? clip(m.text, 300) : null, prog_title: m.title ? clip(m.title, 200) : null });
+      const ev = { type: 'activity', id: l.id, repo: l.repo, item: l.item, machine: l.machine, mode: l.mode, status: l.status, state: m.state, text: m.text || null, at: Date.now() };
+      for (const res of eventClients) res.write(`data: ${JSON.stringify(ev)}\n\n`);
       changed();
     } else if (m.t === 'buffer' && typeof m.data === 'string') buffers.set(l.id, m.data.slice(-BUFFER)); // after a hub restart
     else if (m.t === 'launch_failed') finish(l.id, null, String(m.error || 'launch failed'));
