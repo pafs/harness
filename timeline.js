@@ -182,7 +182,7 @@ function score(file, testsRe) {
     input += (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0);
     output += u.output_tokens || 0;
   }
-  return { exec: !last ? 'none' : last.error ? 'fail' : last.end ? 'pass' : 'none', tests: tests.length, tokens: { input, output } };
+  return { exec: !last ? 'none' : last.error ? 'fail' : last.end ? 'pass' : 'none', tests: tests.length, cmd: last?.label, tokens: { input, output } };
 }
 
 module.exports = { build, resolve, history, score, PROJECTS };
