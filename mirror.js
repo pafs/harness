@@ -365,6 +365,7 @@ async function pull() {
   let removed = 0;
   for (const key of Object.keys(copied)) if (!seen.has(key)) {
     const [root, ...rest] = key.split(':'), f = absOf(root, rest.join(':'));
+    if (never(root, rest.join(':'))) { delete copied[key]; continue; } // now never copied: this machine's file again, left alone
     if (fs.existsSync(f)) { aside(f, 'trash', root, rest.join(':')); removed++; }
     delete copied[key];
   }
