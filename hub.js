@@ -437,6 +437,29 @@ function setLaunch(id, fields) {
   const keys = Object.keys(fields);
   db.prepare(`UPDATE launches SET ${keys.map(k => `${k} = ?`).join(', ')}, updated = ? WHERE id = ?`)
     .run(...keys.map(k => fields[k]), Date.now(), id);
+  if ('status' in fields) statusEvent(getLaunch.get(id));
+}
+
+// `hc events` (M14): one typed line per status change; `hc wait` waits for the one that ends a launch.
+const ACTIVE = new Set(['starting', 'running']);
+const eventClients = new Set(), launchWaiters = new Map(); // launch id -> Set of callbacks
+function statusEvent(l) {
+  if (!l) return;
+  const done = !ACTIVE.has(l.status) && l.status !== 'paused';
+  const ev = { type: done ? 'done' : 'status', id: l.id, repo: l.repo, item: l.item, machine: l.machine, mode: l.mode, status: l.status,
+    ...(done && { code: l.code, error: l.error }), at: Date.now() };
+  for (const res of eventClients) res.write(`data: ${JSON.stringify(ev)}\n\n`);
+  if (done) for (const cb of launchWaiters.get(l.id) || []) cb();
+}
+function waitLaunch(id, ms) {
+  return new Promise(resolve => {
+    const set = launchWaiters.get(id) || new Set();
+    const done = () => { clearTimeout(t); set.delete(done); if (!set.size) launchWaiters.delete(id); resolve(getLaunch.get(id)); };
+    launchWaiters.set(id, set.add(done));
+    const t = setTimeout(done, ms);
+    const l = getLaunch.get(id);
+    if (!l || !ACTIVE.has(l.status)) done();
+  });
 }
 function toRunner(machine, msg) {
   const ws = runners.get(machine);
@@ -454,7 +477,10 @@ function machineFor(name) {
 }
 
 // model: passed to Claude as --model. contracts: pinned from the start (the benchmark's fixed contracts).
-function launch({ repo, item, machine, mode, prompt, model, contracts }, scheduleId = null) {
+// command (M14, `hc run`): any program instead of Claude, as [file, ...args], in cwd (default: the repos
+// folder); label names it (unique among running ones) so a script can `hc wait <label>`.
+function launch({ repo, item, machine, mode, prompt, model, contracts, command, cwd, label }, scheduleId = null) {
+  if (command != null) return launchCommand({ machine, command, cwd, label });
   if (paused()) throw new Error(`paused: ${paused().primary} is primary since a takeover (epoch ${paused().epoch}); run hc handback there`);
   const target = machineFor(machine);
   if (!target) throw new Error(machine ? `machine "${machine}" is not connected` : 'no machine given and no default (HARNESS_DEFAULT_MACHINE)');
@@ -472,6 +498,25 @@ function launch({ repo, item, machine, mode, prompt, model, contracts }, schedul
     VALUES (?, ?, ?, ?, ?, ?, 'starting', ?, ?, ?)`).run(id, shown, item, target, mode || null, prompt ? String(prompt).slice(0, 4000) : null, now, now, scheduleId);
   if (model || contracts) setLaunch(id, { model: model || null, contracts: contracts ? JSON.stringify([...contracts].sort()) : null });
   toRunner(target, { t: 'launch', id, repo: repo || '', item, mode, prompt, model });
+  changed();
+  return getLaunch.get(id);
+}
+
+function launchCommand({ machine, command, cwd, label }) {
+  if (paused()) throw new Error(`paused: ${paused().primary} is primary since a takeover; run hc handback there`);
+  const target = machineFor(machine);
+  if (!target) throw new Error(machine ? `machine "${machine}" is not connected` : 'no machine given and no default (HARNESS_DEFAULT_MACHINE)');
+  if (!Array.isArray(command) || !command.length || !command.every(a => typeof a === 'string') || !command[0]) throw new Error('command must be a list of strings');
+  if (cwd != null && typeof cwd !== 'string') throw new Error('cwd must be a string');
+  const item = label || `run-${Date.now().toString(36)}`;
+  if (!ITEM_RE.test(item)) throw new Error('label must be letters, digits, . _ - (max 64)');
+  const busy = db.prepare(`SELECT machine FROM launches WHERE repo = 'run' AND item = ? AND status IN ('starting', 'running')`).get(item);
+  if (busy) throw new Error(`a command labelled ${item} is already running on ${busy.machine}`);
+  const id = crypto.randomUUID(), now = Date.now();
+  db.prepare(`INSERT INTO launches (id, repo, item, machine, mode, prompt, status, created, updated)
+    VALUES (?, 'run', ?, ?, 'command', ?, 'starting', ?, ?)`).run(id, item, target, command.join(' ').slice(0, 4000), now, now);
+  statusEvent(getLaunch.get(id));
+  toRunner(target, { t: 'launch', id, item, command, cwd: cwd || null });
   changed();
   return getLaunch.get(id);
 }
@@ -604,8 +649,10 @@ function finish(id, code, error) {
   for (const v of viewers.get(id) || []) v.send(`\r\n\x1b[2m[harness: ${error || `exited with code ${code}`}]\x1b[0m\r\n`);
   for (const q of db.prepare(`SELECT id FROM queue WHERE launch_id = ? AND status = 'pending' AND kind IN ('prompt', 'reply', 'grant', 'contract')`).all(id))
     decide(q.id, 'expired', 'launch ended');
-  tg.exited(getLaunch.get(id));
+  const done = getLaunch.get(id);
   changed();
+  if (done.mode === 'command') return; // a script waits on it with hc wait; no score, no ping
+  tg.exited(done);
   scoreLaunch(id).catch(err => console.warn(`[hub] score ${id}: ${err.message}`));
 }
 
@@ -987,6 +1034,31 @@ const server = http.createServer(async (req, res) => {
     }
     const sd = url.match(/^\/api\/scores\/([\w-]+)$/);
     if (sd && req.method === 'GET') { const d = scoreDetail(sd[1]); return d ? json(res, 200, d) : json(res, 404, { error: 'not scored' }); }
+    if (req.method === 'GET' && url === '/api/events') { // typed status lines (hc events)
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
+      res.write(': ok\n\n');
+      eventClients.add(res);
+      req.on('close', () => eventClients.delete(res));
+      return;
+    }
+    const lw = url.match(/^\/api\/launch\/([\w-]+)\/(wait|buffer|send)$/);
+    if (lw) {
+      const l = getLaunch.get(lw[1]);
+      if (!l) return json(res, 404, { error: 'unknown launch' });
+      if (lw[2] === 'wait' && req.method === 'GET') {
+        const s = Math.min(Number(new URL(req.url, 'http://x').searchParams.get('s')) || 25, 55);
+        return json(res, 200, await waitLaunch(l.id, s * 1000));
+      }
+      if (lw[2] === 'buffer' && req.method === 'GET') { res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' }); return res.end(buffers.get(l.id) || ''); }
+      if (lw[2] === 'send' && req.method === 'POST') { // hc send / hc key: what a script types
+        const b = await body(req);
+        if (!ACTIVE.has(l.status)) return json(res, 409, { error: `${l.item} is ${l.status}` });
+        const ok = typeof b.data === 'string' ? toRunner(l.machine, { t: 'input', id: l.id, data: b.data.slice(0, 8192) })
+          : typeof b.text === 'string' && (b.submit ? toRunner(l.machine, { t: 'type', id: l.id, text: b.text.slice(0, 8192) })
+            : toRunner(l.machine, { t: 'input', id: l.id, data: b.text.slice(0, 8192) }));
+        return ok ? json(res, 200, { ok: true }) : json(res, 409, { error: `${l.machine} is not connected` });
+      }
+    }
     const k = url.match(/^\/api\/launch\/([\w-]+)\/kill$/);
     if (k && req.method === 'POST') return kill(getLaunch.get(k[1])) ? json(res, 200, { ok: true }) : json(res, 409, { error: 'not running' });
     if (req.method === 'POST' && url === '/api/schedules') return json(res, 200, addSchedule(await body(req)));
