@@ -264,6 +264,15 @@ If the PC is unreachable for 10 minutes the Mac shows a notification. `hc takeov
 
 A label is unique among running commands, so `hc wait tests` works. Commands show on the board like agents but get no score and no Telegram ping.
 
+**Agents drive agents (M15):** a launched agent can start another agent or a command, wait for it and read its result, through `hc` (`node "$HARNESS_HC" …`; the `skills/harness-hc` skill teaches Claude the commands: link it into `~/.claude/skills/` on each machine). It can't get past the queue, the limits or a proof:
+- Each launched agent gets its own hub token (`HARNESS_TOKEN` in its environment), good only while that launch runs. The hub refuses it for deciding queue items (its own or a child's), updating Harness, schedules, the standby copy and typing in `/term`. Reading the hub's token files asks, always.
+- An agent's `hc run` or `hc new` is a policy `ask` rule (`start an agent or command`), so it waits in the queue unless you add it to a stage grant in `policy.json`.
+- Children are capped at 2 levels and 5 per parent; a child takes its parent's mode and gets its own worktree. Cards show the lineage (`↳ from Q-15`, `⤷ C-1, C-2`), and the parent's score counts its children.
+- `hc send` into another agent is logged on both launches, and can't start with the harness's own feedback texts (`Proof failed:`, `Contract not approved`).
+- Extra commands for this: `hc new … --detach` (print the id, don't attach), `hc wait <id> --idle` (until an agent stops for a prompt) and `hc result <id>` (its last message).
+
+`examples/fix-ci.sh <repo> <branch> [run id]` puts it together: an agent fixes the failing CI run, a second model reviews the fix in its own launch, and the fixer opens the PR only through the queue.
+
 **Updating the PC:** after the first install, run `npm run deploy:win -- http://<pc tailscale ip>:7800` on the Mac (or set `HARNESS_HUB`). It sends Harness's code files to the hub, which writes them, runs `npm install` when `package-lock.json` changed, and restarts the hub and runner (about 10 s). It never touches `harness.db` or the token files. Running agents keep running: their terminals live in `ptyhost.js`, which the restart leaves alone, and the new runner picks them up with their scrollback. (A PC whose runner predates ptyhost refuses while agents run; add `--force` to restart anyway.) A deploy doesn't reload `ptyhost.js` itself, and while it runs Windows keeps `node-pty` loaded, so an update that changes `node-pty` needs a reboot. `deploy.js` waits until the hub reports a new start time and says how long the restart took.
 
 **Which folder a deploy updates:** the files land in the folder that the running `hub.js` lives in, and that copy restarts (`deploy.js` prints `restarted after N s` once the hub is back). If the PC has more than one Harness folder, check that the logon entry (`harness.cmd` in the Startup folder) starts the same one, or a reboot brings the old version back. A restart made by the hub keeps the hub's old environment, so after installing Dafny or a `setx`, restart once more from a new PowerShell window. Its output goes to `restart.log` in the Harness folder.

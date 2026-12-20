@@ -125,13 +125,14 @@ const commands = {
     const l = await api('/api/launch', { machine: o.on, label: o.label, cwd: o.cwd, command: after });
     console.log(`${l.id}  ${l.item}  on ${l.machine}`);
   },
-  async wait(rest) { // exits with the command's exit code, or 1 on timeout
-    const { o, pos } = parse(rest, { value: ['--for'] });
+  async wait(rest) { // exits with the command's exit code, or 1 on timeout; --idle: until an agent stops for a prompt
+    const { o, pos } = parse(rest, { value: ['--for'], bool: ['--idle'] });
     const l = await launchOf(pos[0]), end = o.for ? Date.now() + ms(o.for) : Infinity;
     for (let cur = l; ;) {
       if (!['starting', 'running'].includes(cur.status)) process.exit(cur.code ?? 1);
+      if (o.idle && cur.idle) process.exit(0);
       if (Date.now() >= end) { console.error(`hc: ${l.item} still ${cur.status} after ${o.for}`); process.exit(1); }
-      cur = await api(`/api/launch/${l.id}/wait?s=${Math.max(1, Math.min(55, Math.ceil((end - Date.now()) / 1000)))}`);
+      cur = await api(`/api/launch/${l.id}/wait?s=${Math.max(1, Math.min(55, Math.ceil((end - Date.now()) / 1000)))}${o.idle ? '&idle=1' : ''}`);
     }
   },
   async capture(rest) {
@@ -146,6 +147,10 @@ const commands = {
     if (pos.length < 2) die("usage: hc send [--submit] <id|label> 'text'");
     const l = await launchOf(pos[0]);
     await api(`/api/launch/${l.id}/send`, { text: pos.slice(1).join(' '), submit: !!o.submit });
+  },
+  async result([word]) { // what an agent said last, and its recent tool calls
+    const l = await launchOf(word), r = await api(`/api/launch/${l.id}/result`);
+    console.log(r.last || '(no message yet)');
   },
   async key([word, ...names]) {
     if (!names.length) die('usage: hc key <id|label> <key> [key...]   (ctrl+c, enter, esc, up, ...)');
@@ -189,11 +194,15 @@ const commands = {
     for (let i = 0; i < opts.length; i++) {
       if (opts[i] === '--on') b.machine = opts[++i];
       else if (opts[i] === '--mode') b.mode = opts[++i];
+      else if (opts[i] === '--model') b.model = opts[++i];
+      else if (opts[i] === '--detach') b.detach = true;
       else pos.push(opts[i]);
     }
-    if (pos.length > 2) die('usage: hc new [repo] [item] [--on machine] [--mode auto|ask] [-- prompt]');
+    if (pos.length > 2) die('usage: hc new [repo] [item] [--on machine] [--mode auto|ask] [--model m] [--detach] [-- prompt]');
     [b.repo, b.item] = pos;
-    const l = await api('/api/launch', { ...b, prompt });
+    const { detach, ...req } = b;
+    const l = await api('/api/launch', { ...req, prompt });
+    if (detach) return console.log(`${l.id}  ${l.repo} ${l.item}  on ${l.machine}`); // for scripts and agents: hc wait, hc result
     attach(l.id, `${l.repo} ${l.item} on ${l.machine}`);
   },
 };

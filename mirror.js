@@ -263,7 +263,7 @@ async function discover(claude) {
     const out = await new Promise(resolve => execFile(claude, ['-p', DISCOVER, '--output-format', 'json', '--allowedTools',
       'Read,Grep,Glob,Bash(ls:*),Bash(dir:*),Bash(du:*),Bash(git status:*),Bash(git ls-files:*)',
       '--disallowedTools', 'Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch'],
-    { cwd: PROJECTS, env: { ...process.env, HARNESS_RUNNER_PORT: '9' }, timeout: 600_000, maxBuffer: 10e6 }, (err, o) => resolve(o)));
+    { cwd: PROJECTS, env: { ...process.env, HARNESS_RUNNER_PORT: '9', HARNESS_TOKEN: '' }, timeout: 600_000, maxBuffer: 10e6 }, (err, o) => resolve(o)));
     v = JSON.parse(String(JSON.parse(out).result || '').match(/\{[\s\S]*\}/)[0]);
   } catch {}
   const strs = a => (Array.isArray(a) ? a.map(String) : []);

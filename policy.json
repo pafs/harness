@@ -13,6 +13,9 @@
     { "why": "write outside the repo", "tool": "^(Write|Edit|MultiEdit|NotebookEdit)$", "outsideCwd": true },
     { "why": "proof escape hatch",     "tool": "^(Write|Edit|MultiEdit)$", "path": "\\.dfy$", "content": "\\bassume\\b|\\{:\\s*axiom\\b|\\{:\\s*verify\\s+false\\s*\\}" },
     { "why": "proof escape hatch",     "tool": "^Bash$", "command": "\\.dfy\\b[\\s\\S]*(\\bassume\\b|\\{:\\s*axiom\\b|\\{:\\s*verify\\s+false)|(\\bassume\\b|\\{:\\s*axiom\\b|\\{:\\s*verify\\s+false)[\\s\\S]*\\.dfy\\b" },
+    { "why": "start an agent or command", "tool": "^Bash$", "command": "\\bhc(\\.js)?[\"']?\\s+(run|new)\\b|\\$\\{?HARNESS_HC\\}?[\"']?\\s+(run|new)\\b|/api/launch\\b" },
+    { "why": "harness secrets",        "tool": "^(Read|Write|Edit|MultiEdit)$", "path": "\\.harness-(token|telegram)|\\.harness-mirror[\\\\/](hub|mirror\\.json)" },
+    { "why": "harness secrets",        "tool": "^Bash$", "command": "\\.harness-(token|telegram)|\\.harness-mirror[\\\\/]hub" },
     { "why": "external write via MCP", "tool": "^mcp__.*(create|update|delete|send|write|add|transition|edit|post|upload|comment|reply|move|batch|remove|approve|reject|run)" }
   ],
   "grants": { "PLAN": ["git push", "PR create"], "PROVE": ["PR create"] },

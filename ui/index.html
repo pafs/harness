@@ -391,6 +391,10 @@
       row.append(el('span', 'title', `${l.repo} · ${l.item}`), el('span', 'meta', l.machine));
       if (l.branch) row.append(el('span', 'meta', '⎇ ' + l.branch));
       if (l.resumed) row.append(el('span', 'meta', `🔁 resumed${l.resumed > 1 ? ` ×${l.resumed}` : ''}`));
+      // Lineage (M15): which agent started this one, and which it started.
+      const parent = l.parent && launches.find(x => x.id === l.parent), kids = launches.filter(x => x.parent === l.id);
+      if (l.parent) row.append(el('span', 'meta', `↳ from ${parent ? parent.item : l.parent.slice(0, 8)}`));
+      if (kids.length) row.append(el('span', 'meta', `⤷ ${kids.map(x => x.item).join(', ')}`));
       row.append(el('span', 'status right', st ? (item ? 'needs you' : LABELS[st] || st) : l.status));
       const lane = l.lane ? JSON.parse(l.lane) : null, grants = JSON.parse(l.grants || '[]');
       const sch = l.schedule_id && schedules.find(x => x.id === l.schedule_id);

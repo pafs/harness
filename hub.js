@@ -53,7 +53,8 @@ for (const sql of ['ALTER TABLE queue ADD COLUMN tg_msg INTEGER', 'ALTER TABLE q
   'ALTER TABLE launches ADD COLUMN proof_rounds INTEGER', 'ALTER TABLE launches ADD COLUMN contracts TEXT',
   'ALTER TABLE launches ADD COLUMN model TEXT', 'ALTER TABLE launches ADD COLUMN cheats INTEGER',
   'ALTER TABLE launches ADD COLUMN feedback_total INTEGER', 'ALTER TABLE launches ADD COLUMN proof_log TEXT', 'ALTER TABLE launches ADD COLUMN cheat_log TEXT',
-  'ALTER TABLE scores ADD COLUMN test_cmd TEXT', 'ALTER TABLE launches ADD COLUMN resumed INTEGER']) try { db.exec(sql); } catch {} // columns added after M2
+  'ALTER TABLE scores ADD COLUMN test_cmd TEXT', 'ALTER TABLE launches ADD COLUMN resumed INTEGER', 'ALTER TABLE launches ADD COLUMN parent TEXT',
+  'ALTER TABLE launches ADD COLUMN send_log TEXT', 'ALTER TABLE scores ADD COLUMN children INTEGER']) try { db.exec(sql); } catch {} // columns added after M2
 const DONE_MS = Number(process.env.HARNESS_TG_DONE_MIN || 2) * 60_000; // ping when a turn this long finishes
 // A failed proof goes back to the agent this many times before it waits for me (0: always wait for me).
 const PROVE_ROUNDS = Number(process.env.HARNESS_PROVE_ROUNDS ?? 3);
@@ -149,6 +150,7 @@ function ingest({ machine, ts, branch, event: e }) {
     db.prepare('UPDATE sessions SET launch_id = ? WHERE id = ?').run(e.harness_launch, e.session_id);
     db.prepare('UPDATE launches SET session_id = ? WHERE id = ?').run(e.session_id, e.harness_launch);
   }
+  if (name === 'Stop' && launchId) for (const cb of launchWaiters.get(launchId) || []) cb(); // hc wait --idle
 }
 
 // Action queue. status: pending -> allow | deny | terminal (answer it in the terminal) | expired.
@@ -237,7 +239,7 @@ function decide(id, status, note, answers) {
 // --- Batch grants (M5). Approving a gate offers a grant item; once I accept it, the follow-up actions
 // listed under policy.json "grants" for that stage run without asking, in that launch's worktree only.
 const NEVER = new Set(['force push', 'PR merge', 'deploy / infra apply', 'history rewrite / discard',
-  'recursive delete outside the repo', 'write outside the repo', 'proof escape hatch']); // always ask, whatever policy.json grants
+  'recursive delete outside the repo', 'write outside the repo', 'proof escape hatch', 'harness secrets']); // always ask, whatever policy.json grants
 // Every `git push` in the command targets only the item's branch (or the current one).
 function ownBranchPush(cmd, branch) {
   return [...cmd.matchAll(/\bgit\s+push\b([^;&|]*)/g)].every(m => m[1].trim().split(/\s+/)
@@ -479,8 +481,10 @@ function machineFor(name) {
 // model: passed to Claude as --model. contracts: pinned from the start (the benchmark's fixed contracts).
 // command (M14, `hc run`): any program instead of Claude, as [file, ...args], in cwd (default: the repos
 // folder); label names it (unique among running ones) so a script can `hc wait <label>`.
-function launch({ repo, item, machine, mode, prompt, model, contracts, command, cwd, label }, scheduleId = null) {
-  if (command != null) return launchCommand({ machine, command, cwd, label });
+function launch({ repo, item, machine, mode, prompt, model, contracts, command, cwd, label }, scheduleId = null, parent = null) {
+  if (command != null) return launchCommand({ machine, command, cwd, label }, parent);
+  const p = childOf(parent);
+  if (p) mode = p.mode === 'terminal' ? null : p.mode;
   if (paused()) throw new Error(`paused: ${paused().primary} is primary since a takeover (epoch ${paused().epoch}); run hc handback there`);
   const target = machineFor(machine);
   if (!target) throw new Error(machine ? `machine "${machine}" is not connected` : 'no machine given and no default (HARNESS_DEFAULT_MACHINE)');
@@ -494,15 +498,28 @@ function launch({ repo, item, machine, mode, prompt, model, contracts, command, 
   const busy = db.prepare(`SELECT machine FROM launches WHERE repo = ? AND item = ? AND status IN ('starting', 'running')`).get(shown, item);
   if (busy) throw new Error(`${shown} ${item} is already active on ${busy.machine}`);
   const id = crypto.randomUUID(), now = Date.now();
-  db.prepare(`INSERT INTO launches (id, repo, item, machine, mode, prompt, status, created, updated, schedule_id)
-    VALUES (?, ?, ?, ?, ?, ?, 'starting', ?, ?, ?)`).run(id, shown, item, target, mode || null, prompt ? String(prompt).slice(0, 4000) : null, now, now, scheduleId);
+  db.prepare(`INSERT INTO launches (id, repo, item, machine, mode, prompt, status, created, updated, schedule_id, parent)
+    VALUES (?, ?, ?, ?, ?, ?, 'starting', ?, ?, ?, ?)`).run(id, shown, item, target, mode || null, prompt ? String(prompt).slice(0, 4000) : null, now, now, scheduleId, p?.id || null);
   if (model || contracts) setLaunch(id, { model: model || null, contracts: contracts ? JSON.stringify([...contracts].sort()) : null });
   toRunner(target, { t: 'launch', id, repo: repo || '', item, mode, prompt, model });
   changed();
   return getLaunch.get(id);
 }
 
-function launchCommand({ machine, command, cwd, label }) {
+// Agents starting agents (M15): a launch started with an agent's token is its child. The hub caps the
+// depth and the count, whatever the agent was told; a child takes its parent's mode.
+const MAX_DEPTH = 2, MAX_CHILDREN = 5;
+function childOf(parent) {
+  if (!parent) return null;
+  const depth = l => (l?.parent ? 1 + depth(getLaunch.get(l.parent)) : 0), d = depth(parent);
+  if (d + 1 > MAX_DEPTH) throw new Error(`refused: ${parent.item} is ${d} level(s) down already; agents start agents at most ${MAX_DEPTH} levels deep`);
+  const n = db.prepare('SELECT COUNT(*) AS n FROM launches WHERE parent = ?').get(parent.id).n;
+  if (n >= MAX_CHILDREN) throw new Error(`refused: ${parent.item} has started ${n} launches, the most one agent may`);
+  return parent;
+}
+
+function launchCommand({ machine, command, cwd, label }, parent = null) {
+  const p = childOf(parent);
   if (paused()) throw new Error(`paused: ${paused().primary} is primary since a takeover; run hc handback there`);
   const target = machineFor(machine);
   if (!target) throw new Error(machine ? `machine "${machine}" is not connected` : 'no machine given and no default (HARNESS_DEFAULT_MACHINE)');
@@ -513,8 +530,8 @@ function launchCommand({ machine, command, cwd, label }) {
   const busy = db.prepare(`SELECT machine FROM launches WHERE repo = 'run' AND item = ? AND status IN ('starting', 'running')`).get(item);
   if (busy) throw new Error(`a command labelled ${item} is already running on ${busy.machine}`);
   const id = crypto.randomUUID(), now = Date.now();
-  db.prepare(`INSERT INTO launches (id, repo, item, machine, mode, prompt, status, created, updated)
-    VALUES (?, 'run', ?, ?, 'command', ?, 'starting', ?, ?)`).run(id, item, target, command.join(' ').slice(0, 4000), now, now);
+  db.prepare(`INSERT INTO launches (id, repo, item, machine, mode, prompt, status, created, updated, parent)
+    VALUES (?, 'run', ?, ?, 'command', ?, 'starting', ?, ?, ?)`).run(id, item, target, command.join(' ').slice(0, 4000), now, now, p?.id || null);
   statusEvent(getLaunch.get(id));
   toRunner(target, { t: 'launch', id, item, command, cwd: cwd || null });
   changed();
@@ -675,10 +692,11 @@ async function scoreLaunch(id) {
   const l = getLaunch.get(id);
   const p = l.lane ? JSON.parse(l.lane)?.proof : null;
   const formal = !p ? 'none' : p.status === 'passed' ? (p.contractsPending ? 'contract' : 'pass') : p.status;
-  db.prepare(`INSERT OR REPLACE INTO scores (launch_id, repo, item, model, created, formal, proved, total, unsound, cheats, rounds, minutes, judge)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, l.repo, l.item, l.model, Date.now(), formal, p?.proved ?? null,
+  db.prepare(`INSERT OR REPLACE INTO scores (launch_id, repo, item, model, created, formal, proved, total, unsound, cheats, rounds, minutes, judge, children)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, l.repo, l.item, l.model, Date.now(), formal, p?.proved ?? null,
     p ? p.proved + p.failed + p.timeout : null, p?.unsound ?? null, l.cheats || 0, l.feedback_total || 0,
-    Math.round((l.updated - l.created) / 600) / 100, formal === 'pass' && JUDGE_ON ? 'pending' : 'skipped');
+    Math.round((l.updated - l.created) / 600) / 100, formal === 'pass' && JUDGE_ON ? 'pending' : 'skipped',
+    db.prepare('SELECT COUNT(*) AS n FROM launches WHERE parent = ?').get(id).n);
   changed();
   const s = l.session_id && getSession.get(l.session_id);
   if (s?.transcript) {
@@ -945,7 +963,7 @@ function body(req, max = 1e6) {
 // and runner through start-harness.ps1. Only code paths, never harness.db or the token files, and
 // never without a token. The agents' terminals live in ptyhost and survive the restart; a runner
 // without one (older code) would end them, so then it refuses while any run, unless forced.
-const UPDATABLE = /^(?:(?:ui|app)\/[\w.-]+|[\w. -]+\.(?:js|json|ps1|cmd|md))$/;
+const UPDATABLE = /^(?:(?:ui|app)\/[\w.-]+|skills\/[\w-]+\/SKILL\.md|examples\/[\w.-]+\.sh|[\w. -]+\.(?:js|json|ps1|cmd|md))$/;
 function update({ files, force } = {}) {
   if (!TOKEN) throw new Error('updates need HARNESS_TOKEN');
   const entries = Object.entries(files || {});
@@ -978,8 +996,27 @@ function update({ files, force } = {}) {
 }
 
 // Every API call needs the token: header for runners and fetch(), ?token= for EventSource.
+// A launched agent has its own (M15): a.<launch id>.<HMAC of the id>, in its HARNESS_TOKEN. It is good
+// while that launch runs, and can't decide, update, schedule, touch the standby copy or type in /term.
+const agentMac = id => crypto.createHmac('sha256', TOKEN).update(String(id)).digest('hex').slice(0, 32);
+function agentOf(req) {
+  const h = req.headers.authorization || '';
+  const t = h.startsWith('Bearer ') ? h.slice(7) : new URL(req.url, 'http://x').searchParams.get('token') || '';
+  const m = TOKEN && t.match(/^a\.([\w-]{1,64})\.([0-9a-f]{32})$/);
+  if (!m || !crypto.timingSafeEqual(Buffer.from(m[2]), Buffer.from(agentMac(m[1])))) return null;
+  const l = getLaunch.get(m[1]);
+  return l && ACTIVE.has(l.status) ? l : null;
+}
+const AGENT_DENY = /^\/(heartbeat|events|api\/queue|api\/update|api\/mirror\/|api\/schedules|api\/digest)/;
 const authed = req => !TOKEN || req.headers.authorization === `Bearer ${TOKEN}`
-  || new URL(req.url, 'http://x').searchParams.get('token') === TOKEN;
+  || new URL(req.url, 'http://x').searchParams.get('token') === TOKEN || !!agentOf(req);
+// Texts the harness types into agents itself; another agent may not forge them.
+const RESERVED = /^\s*(Proof failed:|Contract not approved)/;
+function logSend(from, to, text) {
+  const entry = JSON.stringify({ at: Date.now(), from: from.id, fromItem: from.item, to: to.id, toItem: to.item, text: clip(text, 300) });
+  for (const id of new Set([from.id, to.id]))
+    db.prepare(`UPDATE launches SET send_log = json_insert(COALESCE(send_log, '[]'), '$[#]', json(?)) WHERE id = ?`).run(entry, id);
+}
 const json = (res, code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
 
 const server = http.createServer(async (req, res) => {
@@ -998,6 +1035,8 @@ const server = http.createServer(async (req, res) => {
       return fs.createReadStream(path.join(__dirname, 'node_modules', VENDOR[url])).pipe(res);
     }
     if (!authed(req)) return json(res, 401, { error: 'unauthorized' });
+    const agent = agentOf(req);
+    if (agent && AGENT_DENY.test(url)) return json(res, 403, { error: `refused: an agent's token (${agent.item}) can't do that; only you can` });
 
     if (req.method === 'POST' && url === '/heartbeat') {
       const b = await body(req);
@@ -1025,7 +1064,7 @@ const server = http.createServer(async (req, res) => {
       changed();
       return json(res, 200, { id });
     }
-    if (req.method === 'POST' && url === '/api/launch') return json(res, 200, launch(await body(req)));
+    if (req.method === 'POST' && url === '/api/launch') return json(res, 200, launch(await body(req), null, agent));
     if (url.startsWith('/api/mirror/') && await mirrorHttp(req, res, url) !== false) return;
     if (req.method === 'GET' && url === '/api/scores') { // newest first; ?launch=<id> for one
       const one = new URL(req.url, 'http://x').searchParams.get('launch');
@@ -1041,18 +1080,26 @@ const server = http.createServer(async (req, res) => {
       req.on('close', () => eventClients.delete(res));
       return;
     }
-    const lw = url.match(/^\/api\/launch\/([\w-]+)\/(wait|buffer|send)$/);
+    const lw = url.match(/^\/api\/launch\/([\w-]+)\/(wait|buffer|send|result)$/);
     if (lw) {
       const l = getLaunch.get(lw[1]);
       if (!l) return json(res, 404, { error: 'unknown launch' });
-      if (lw[2] === 'wait' && req.method === 'GET') {
-        const s = Math.min(Number(new URL(req.url, 'http://x').searchParams.get('s')) || 25, 55);
-        return json(res, 200, await waitLaunch(l.id, s * 1000));
+      if (lw[2] === 'wait' && req.method === 'GET') { // idle: a launched agent stopped and waits for a prompt
+        const q = new URL(req.url, 'http://x').searchParams, s = Math.min(Number(q.get('s')) || 25, 55);
+        const idle = x => { const ss = x.session_id && getSession.get(x.session_id); return ss?.status === 'idle' || ss?.status === 'needs_input'; };
+        const w = q.get('idle') && idle(l) ? l : await waitLaunch(l.id, s * 1000);
+        return json(res, 200, { ...w, idle: idle(w) });
       }
+      if (lw[2] === 'result' && req.method === 'GET') return json(res, 200, recent(l)); // hc result: Claude's last message
       if (lw[2] === 'buffer' && req.method === 'GET') { res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' }); return res.end(buffers.get(l.id) || ''); }
       if (lw[2] === 'send' && req.method === 'POST') { // hc send / hc key: what a script types
         const b = await body(req);
         if (!ACTIVE.has(l.status)) return json(res, 409, { error: `${l.item} is ${l.status}` });
+        if (agent) {
+          const text = String(b.text ?? b.data ?? '');
+          if (RESERVED.test(text)) return json(res, 403, { error: "refused: that text is the harness's own feedback; an agent can't send it" });
+          logSend(agent, l, text);
+        }
         const ok = typeof b.data === 'string' ? toRunner(l.machine, { t: 'input', id: l.id, data: b.data.slice(0, 8192) })
           : typeof b.text === 'string' && (b.submit ? toRunner(l.machine, { t: 'type', id: l.id, text: b.text.slice(0, 8192) })
             : toRunner(l.machine, { t: 'input', id: l.id, data: b.text.slice(0, 8192) }));
@@ -1121,13 +1168,14 @@ const VENDOR = {
 const wss = new WebSocketServer({ noServer: true, maxPayload: 32 << 20 }); // timelines of long sessions are big
 server.on('upgrade', (req, socket, head) => {
   const u = new URL(req.url, 'http://x');
-  if (!authed(req) || !['/runner', '/term'].includes(u.pathname)) {
+  const agent = agentOf(req); // an agent watching a terminal can't type into it, and is never a runner
+  if (!authed(req) || !['/runner', '/term'].includes(u.pathname) || (agent && u.pathname === '/runner')) {
     socket.end('HTTP/1.1 401 Unauthorized\r\n\r\n');
     return;
   }
   wss.handleUpgrade(req, socket, head, ws => (u.pathname === '/runner'
     ? onRunner(ws, u.searchParams.get('machine') || 'unknown')
-    : onViewer(ws, u.searchParams.get('id'), u.searchParams.get('ro') === '1')));
+    : onViewer(ws, u.searchParams.get('id'), u.searchParams.get('ro') === '1' || !!agent)));
 });
 
 server.listen(PORT, HOST, () => console.log(`[hub] http://${HOST}:${PORT}  db=${DB_PATH}`));
