@@ -142,7 +142,7 @@ The policy lives in a single `policy.yaml` on the hub, written as allow and ask 
 `/run <repo> <item> [mac|pc] [auto|ask]`, `/status`, `/queue`, `/logs <id>`, `/stop <id>`, `/schedule list|add|rm`.
 Queue items arrive as messages with inline Approve, Deny and Reply buttons. Reply sends free text back to the agent.
 
-**Mobile web**: the same UI over Tailscale, with a layout tuned for the queue and the lanes. There is no terminal typing on the phone in v1; it is read-only there.
+**Mobile web**: the same UI over Tailscale, with a layout tuned for the queue and the lanes. The terminal takes typing there too, with a key bar for Esc, Tab, Ctrl and the arrows, and the page can be saved to the home screen.
 
 **Schedules**: cron expressions on the hub, each mapping to a launch spec (repo, prompt or SDLC command, machine, autonomy).
 
@@ -160,6 +160,7 @@ The top bar shows counts (running, needs you, failed), the machines that are onl
 Added after v1:
 - **Session timeline:** clicking any session or launch card, or a session in **History**, opens a Gantt chart. It has a row per turn and per sub-agent, stage bands, approval and PR marks, the time spent waiting on me, and folded idle gaps.
 - **`hc` (mirrored terminal):** `hc [claude args]` in any terminal asks the local node (WebSocket `127.0.0.1:7801/attach`) to start Claude Code in that folder in a PTY, with no worktree or branch. Both the terminal and the app type into the same PTY. The hub records it as a launch with mode `terminal` (repo = folder name, item `hc-xxxx`), so attach, Stop and queue answers work as for launched sessions. Closing the terminal leaves Claude running; the last resize wins when the two views differ; a node restart ends it. Without a node, `hc` runs plain `claude`.
+- **`hc new|attach|ls`:** the same terminal from any shell, through the hub's `/term` (`HARNESS_HUB` or `~/.harness-hub`, token from `HARNESS_TOKEN` or `~/.harness-token`). `ctrl+]` detaches. With several viewers, the one that typed last sets the terminal size.
 - **New task:** pick the machine first. **Repo** then lists that machine's git repos. Empty means a plain session in its repos folder, with no worktree or branch.
 
 ## 12. Security
@@ -167,7 +168,7 @@ Added after v1:
 - No port is exposed beyond Tailscale. The hub binds to its Tailscale IP, and nodes authenticate with a pre-shared token.
 - The Telegram bot uses a chat ID allowlist. Text arriving from Telegram is treated as task input and never as policy changes.
 - Secrets (bot token, node token) live in the OS keychain or the Windows Credential Manager, never in SQLite or logs.
-- The PTY attach is available only from the desktop app, and on the phone it is read-only.
+- Typing into a terminal needs the hub token, from any device, the same as answering the queue.
 - The node's `/attach` endpoint (for `hc`) listens on `127.0.0.1` only and refuses any request with an `Origin` header, so a web page can't start Claude through it.
 
 ## 13. Success criteria (v1)
@@ -183,8 +184,9 @@ Added after v1:
 | M1 | hub and node skeleton, SQLite, hooks to session registry, basic Electron session list | Live status for Claude Code |
 | M2 ✅ | Risk policy (`policy.json`), blocking PreToolUse approval for risky calls (60 min, then terminal prompt), action queue in the UI, token login | Approve from the desktop |
 | M3 ✅ | Telegram bot: pings for queue items with Approve / Deny / Terminal buttons, reply to deny with a note, ping when a long turn finishes, `/status`, `/queue` | Success criterion 1 |
-| M4 ✅ | Worktree launcher, Claude Code in a PTY, live xterm attach (read-only on phones), Stop, answering Claude's own permission prompts in launched sessions from the queue or Telegram (typed into the PTY), Telegram `/run`, exit/failed/stopped pings | Launch and deep dive; success criterion 3 apart from the lanes |
+| M4 ✅ | Worktree launcher, Claude Code in a PTY, live xterm attach, Stop, answering Claude's own permission prompts in launched sessions from the queue or Telegram (typed into the PTY), Telegram `/run`, exit/failed/stopped pings | Launch and deep dive; success criterion 3 apart from the lanes |
 | M5 ✅ | SDLC lanes from `sdlc/` state, gates as queue items (reply to a stopped agent; AskUserQuestion answered through the hook), **batch grants** offered when a stage is approved | Lanes view; success criterion 3 apart from the phone layout |
+| M11 ✅ | Any terminal from any device: `hc new/attach/ls` through the hub, `ctrl+]` detach, terminal size from the viewer that typed last, a phone key bar and a web app manifest. Plan for M11–M16: `PLAN-REMOTE.md` | Work on the Mac, agents on the PC |
 | M10 ✅ | Scores: a `scores` row per finished launch (exec from the transcript's last test command, a read-only headless judge after a green proof, formal from the proof against the pinned contract, plus cheats, rounds, tokens and minutes), `GET /api/scores`, a quality line in the digest, a Scores view in the app (filters, a summary per model, per-launch detail from `GET /api/scores/<launch>`, a score line on finished launch cards); `bench.js` with 20 Dafny tasks (easy / hard / trap) with hidden tests and reference solutions, an isolated hub and runner per run, result files and a comparison with `REGRESSION` flags; `--check` validates the tasks | Measurable, and changes show up as regressions |
 | M9 ✅ | No cheating: the contract surface (clauses, plus functions and predicates in full) is approved once in a `contract` queue item and pinned in the hub's DB; any change asks again and holds PROVE and its grant; `assume`, `{:axiom}`, `{:verify false}`, body-less lemmas and contradictory preconditions make a proof `unsound` (= failed), via `--warn-contradictory-assumptions` and `dafny audit`; a `content`/`path` policy rule asks before an escape hatch is written into a `.dfy` file | The agent can't cheat the proof |
 | M8 ✅ | Proof feedback: the Stop that started a proof run (`harness_proving` = the files' fingerprint) holds its reply item; a failure is typed back to the agent with `.harness/proof.md` (never committed) for up to `HARNESS_PROVE_ROUNDS` rounds in a row, with no ping; a pass, giving up or a checker error queue the reply with the result on top; my reply resets the count; `HARNESS_PROVE_WAIT_MIN` fallback | The agent proves code unattended |

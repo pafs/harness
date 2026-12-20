@@ -424,6 +424,7 @@ const DEFAULT_MACHINE = process.env.HARNESS_DEFAULT_MACHINE || '';
 const ITEM_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const runners = new Map(); // machine -> ws
 const viewers = new Map(); // launch id -> Set of ws
+const sizers = new Map(); // launch id -> the viewer that typed last: its size is the terminal's
 const buffers = new Map(); // launch id -> recent output. ponytail: in memory, lost on hub restart
 const getLaunch = db.prepare('SELECT * FROM launches WHERE id = ?');
 function setLaunch(id, fields) {
@@ -711,10 +712,21 @@ function onViewer(ws, id, readOnly) {
     let m;
     try { m = JSON.parse(raw); } catch { return; }
     if (readOnly) return;
-    if (m.t === 'input' && typeof m.data === 'string') toRunner(l.machine, { t: 'input', id, data: m.data.slice(0, 8192) });
-    else if (m.t === 'resize') toRunner(l.machine, { t: 'resize', id, cols: m.cols | 0, rows: m.rows | 0 });
+    const resize = () => ws.size && toRunner(l.machine, { t: 'resize', id, ...ws.size });
+    if (m.t === 'input' && typeof m.data === 'string') {
+      if (sizers.get(id) !== ws) { sizers.set(id, ws); resize(); }
+      toRunner(l.machine, { t: 'input', id, data: m.data.slice(0, 8192) });
+    } else if (m.t === 'resize') {
+      ws.size = { cols: m.cols | 0, rows: m.rows | 0 };
+      if (!sizers.has(id)) sizers.set(id, ws);
+      if (sizers.get(id) === ws) resize();
+    }
   });
-  ws.on('close', () => { set.delete(ws); if (!set.size) viewers.delete(id); });
+  ws.on('close', () => {
+    set.delete(ws);
+    if (!set.size) viewers.delete(id);
+    if (sizers.get(id) === ws) sizers.delete(id);
+  });
 }
 
 const tg = require('./telegram').create({
@@ -792,6 +804,10 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && (url === '/' || url === '/index.html')) {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       return fs.createReadStream(path.join(__dirname, 'ui', 'index.html')).pipe(res);
+    }
+    if (req.method === 'GET' && url === '/manifest.webmanifest') {
+      res.writeHead(200, { 'content-type': 'application/manifest+json' });
+      return fs.createReadStream(path.join(__dirname, 'ui', 'manifest.webmanifest')).pipe(res);
     }
     if (req.method === 'GET' && VENDOR[url]) {
       res.writeHead(200, { 'content-type': url.endsWith('.css') ? 'text/css' : 'text/javascript', 'cache-control': 'max-age=86400' });
