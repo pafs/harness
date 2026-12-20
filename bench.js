@@ -76,7 +76,7 @@ async function bench() {
   fs.mkdirSync(repos);
   const env = { ...process.env, HARNESS_HUB_PORT: String(PORT), HARNESS_RUNNER_PORT: String(PORT + 1), HARNESS_HUB: `http://127.0.0.1:${PORT}`,
     HARNESS_TOKEN: 'bench', HARNESS_MACHINE: 'bench', HARNESS_DB: path.join(dir, 'h.db'), HARNESS_REPOS: repos,
-    HARNESS_TG_TOKEN: '', HARNESS_TG_CHAT: '', HARNESS_DIGEST_AT: '', HARNESS_PROVE_WAIT_MIN: '10' };
+    HARNESS_TG_TOKEN: '', HARNESS_TG_CHAT: '', HARNESS_DIGEST_AT: '', HARNESS_PROVE_WAIT_MIN: '10', HARNESS_PTYHOST: 'off' };
   for (const k of Object.keys(env)) if (k.startsWith('CLAUDE_CODE') || k === 'CLAUDECODE') delete env[k];
   const log = fs.openSync(path.join(dir, 'harness.log'), 'a');
   const procs = ['hub.js', 'runner.js'].map(f => spawn(process.execPath, [path.join(__dirname, f)], { env, stdio: ['ignore', log, log] }));

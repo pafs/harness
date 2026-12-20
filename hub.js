@@ -53,7 +53,7 @@ for (const sql of ['ALTER TABLE queue ADD COLUMN tg_msg INTEGER', 'ALTER TABLE q
   'ALTER TABLE launches ADD COLUMN proof_rounds INTEGER', 'ALTER TABLE launches ADD COLUMN contracts TEXT',
   'ALTER TABLE launches ADD COLUMN model TEXT', 'ALTER TABLE launches ADD COLUMN cheats INTEGER',
   'ALTER TABLE launches ADD COLUMN feedback_total INTEGER', 'ALTER TABLE launches ADD COLUMN proof_log TEXT', 'ALTER TABLE launches ADD COLUMN cheat_log TEXT',
-  'ALTER TABLE scores ADD COLUMN test_cmd TEXT']) try { db.exec(sql); } catch {} // columns added after M2
+  'ALTER TABLE scores ADD COLUMN test_cmd TEXT', 'ALTER TABLE launches ADD COLUMN resumed INTEGER']) try { db.exec(sql); } catch {} // columns added after M2
 const DONE_MS = Number(process.env.HARNESS_TG_DONE_MIN || 2) * 60_000; // ping when a turn this long finishes
 // A failed proof goes back to the agent this many times before it waits for me (0: always wait for me).
 const PROVE_ROUNDS = Number(process.env.HARNESS_PROVE_ROUNDS ?? 3);
@@ -428,6 +428,7 @@ const BUFFER = 256 * 1024; // replayed to a viewer when it attaches
 const DEFAULT_MACHINE = process.env.HARNESS_DEFAULT_MACHINE || '';
 const ITEM_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const runners = new Map(); // machine -> ws
+const ptyhosts = new Map(); // machine -> whether its terminals outlive a runner restart (M12)
 const viewers = new Map(); // launch id -> Set of ws
 const sizers = new Map(); // launch id -> the viewer that typed last: its size is the terminal's
 const buffers = new Map(); // launch id -> recent output. ponytail: in memory, lost on hub restart
@@ -477,6 +478,13 @@ function launch({ repo, item, machine, mode, prompt, model, contracts }, schedul
 
 const stopping = new Set(); // launches I asked to stop: their exit is not a failure
 const pausing = new Set(); // launches stopped because another machine took over (M13): resumed on handback
+// Carries on a launch whose terminal is gone: `claude --resume <session>` in its folder.
+function resumeLaunch(l, why) {
+  setLaunch(l.id, { status: 'starting', error: null, resumed: (l.resumed || 0) + 1 });
+  toRunner(l.machine, { t: 'launch', id: l.id, repo: l.repo === 'root' ? '' : l.repo, item: l.item, mode: l.mode, model: l.model, resume: l.session_id });
+  tg.notify(`🔁 ${l.repo} ${l.item} ${why}`);
+  changed();
+}
 function kill(l) {
   if (!l || l.status !== 'running' || !toRunner(l.machine, { t: 'kill', id: l.id })) return false;
   stopping.add(l.id);
@@ -660,10 +668,14 @@ function onRunner(ws, machine) {
     let m;
     try { m = JSON.parse(raw); } catch { return; }
     if (m.t === 'reply') { const a = asks.get(m.req); if (a && a.machine === machine) a.done(m.error, m.data); return; }
-    if (m.t === 'hello') { // launches the runner no longer has died with it
+    if (m.t === 'hello') { // launches the runner no longer has: their terminal is gone (a reboot, or a runner without ptyhost)
+      ptyhosts.set(machine, !!m.ptyhost);
       const alive = new Set(Array.isArray(m.ptys) ? m.ptys : []);
-      for (const l of db.prepare(`SELECT id FROM launches WHERE machine = ? AND status = 'running'`).all(machine))
-        if (!alive.has(l.id)) finish(l.id, null, 'runner restarted');
+      for (const l of db.prepare(`SELECT * FROM launches WHERE machine = ? AND status = 'running'`).all(machine)) {
+        if (alive.has(l.id)) continue;
+        if (l.session_id && l.mode !== 'terminal') resumeLaunch(l, `resumed after ${machine} restarted`);
+        else finish(l.id, null, 'runner restarted');
+      }
       return;
     }
     if (m.t === 'adopted' && typeof m.id === 'string') { // an `hc` session started in my own terminal
@@ -682,7 +694,8 @@ function onRunner(ws, machine) {
     } else if (m.t === 'launched') {
       setLaunch(l.id, { status: 'running', cwd: String(m.cwd || ''), branch: String(m.branch || '') });
       changed();
-    } else if (m.t === 'launch_failed') finish(l.id, null, String(m.error || 'launch failed'));
+    } else if (m.t === 'buffer' && typeof m.data === 'string') buffers.set(l.id, m.data.slice(-BUFFER)); // after a hub restart
+    else if (m.t === 'launch_failed') finish(l.id, null, String(m.error || 'launch failed'));
     else if (m.t === 'exit') finish(l.id, Number(m.code));
     else if (m.t === 'lane') onLane(l, m.lane);
   });
@@ -754,12 +767,11 @@ function setEpoch({ epoch, primary }) {
     tg.notify(`⏸ ${primary} took over (epoch ${epoch}): agents here are paused until hc handback`);
   } else {
     const back = db.prepare(`SELECT * FROM launches WHERE status = 'paused'`).all();
+    tg.notify(`▶️ Back on ${primary} (epoch ${epoch})`);
     for (const l of back) {
-      if (!l.session_id) { setLaunch(l.id, { status: 'stopped', error: 'paused before its session started' }); continue; }
-      setLaunch(l.id, { status: 'starting', error: null });
-      toRunner(l.machine, { t: 'launch', id: l.id, repo: l.repo === 'root' ? '' : l.repo, item: l.item, mode: l.mode, model: l.model, resume: l.session_id });
+      if (l.session_id) resumeLaunch(l, 'resumed after handback');
+      else setLaunch(l.id, { status: 'stopped', error: 'paused before its session started' });
     }
-    tg.notify(`▶️ Back on ${primary} (epoch ${epoch})${back.length ? `: ${back.length} paused agent(s) resumed` : ''}`);
   }
   changed();
   return kvGet('epoch');
@@ -884,8 +896,8 @@ function body(req, max = 1e6) {
 
 // Code pushed from the Mac (`npm run deploy:win`): overwrite Harness's own files, then restart hub
 // and runner through start-harness.ps1. Only code paths, never harness.db or the token files, and
-// never without a token. Restarting the runner kills the agents running on this machine, so it
-// refuses while any are, unless forced.
+// never without a token. The agents' terminals live in ptyhost and survive the restart; a runner
+// without one (older code) would end them, so then it refuses while any run, unless forced.
 const UPDATABLE = /^(?:(?:ui|app)\/[\w.-]+|[\w. -]+\.(?:js|json|ps1|cmd|md))$/;
 function update({ files, force } = {}) {
   if (!TOKEN) throw new Error('updates need HARNESS_TOKEN');
@@ -894,7 +906,7 @@ function update({ files, force } = {}) {
   const bad = entries.find(([f, b64]) => !UPDATABLE.test(f) || f.split('/').includes('..') || typeof b64 !== 'string');
   if (bad) throw new Error(`refusing ${bad[0]}`);
   const here = process.env.HARNESS_MACHINE;
-  const busy = here && db.prepare(`SELECT repo, item FROM launches WHERE machine = ? AND status IN ('starting', 'running')`).all(here);
+  const busy = here && !ptyhosts.get(here) && db.prepare(`SELECT repo, item FROM launches WHERE machine = ? AND status IN ('starting', 'running')`).all(here);
   if (busy?.length && !force) throw new Error(`${busy.length} agent(s) running on ${here} (${busy.map(l => `${l.repo} ${l.item}`).join(', ')}): a restart would stop them. Use --force`);
   for (const [f, b64] of entries) {
     const dst = path.join(__dirname, f);
