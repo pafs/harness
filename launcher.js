@@ -313,11 +313,20 @@ function start({ hub, token, machine }) {
 
   // `hc run` (M14): any program in a terminal, in a folder under HARNESS_REPOS. ponytail: no shell, so
   // a builtin or a pipeline needs `sh -c '...'` (or `cmd /c ...` on Windows).
+  // node-pty on Windows starts a program only by its file name (cmd.exe, npm.cmd), so a bare "cmd" or
+  // "npm" is looked up on PATH with PATHEXT here, the way a shell would.
+  function which(file, env) {
+    if (process.platform !== 'win32' || path.extname(file) || /[\\/]/.test(file)) return file;
+    const exts = (env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean);
+    for (const dir of (env.PATH || env.Path || '').split(';').filter(Boolean))
+      for (const ext of exts) if (fs.existsSync(path.join(dir, file + ext))) return path.join(dir, file + ext);
+    return file;
+  }
   function runCommand({ id, item, command, dir, cols, rows }) {
     const cwd = dir ? path.resolve(ROOTS[0], dir) : ROOTS[0];
     if (!ROOTS.some(r => inside(cwd, r)) || !fs.existsSync(cwd)) throw new Error(`cwd ${cwd} is not a folder under ${ROOTS.join(', ')}`);
     const env = agentEnv(id);
-    const p = spawnPty(id, command[0], command.slice(1), { name: 'xterm-256color', cols, rows, cwd, env }, { kind: 'command', cwd, item });
+    const p = spawnPty(id, which(command[0], env), command.slice(1), { name: 'xterm-256color', cols, rows, cwd, env }, { kind: 'command', cwd, item });
     ptys.set(id, p);
     const status = progStatus(st => send({ t: 'activity', id, ...st }));
     p.onData(data => { out(id, data); status(data); });
