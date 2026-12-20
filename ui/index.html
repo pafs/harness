@@ -65,6 +65,13 @@
   .st.ghost { border-style: dashed; opacity: .6; }
   .st.bad { color: var(--failed); border-color: var(--failed); }
   .st[title*="click for details"] { cursor: pointer; }
+  table.scores { border-collapse: collapse; font-size: 12px; margin-top: 8px; }
+  table.scores th, table.scores td { padding: 3px 8px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+  table.scores .bad, .meta.bad { color: var(--needs); }
+  table.scores tr.detail td { white-space: normal; background: var(--bg); }
+  .scdetail { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; padding: 4px 0; max-width: 1000px; }
+  .scdetail > div:not(.actions) { white-space: pre-wrap; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .scfilters { gap: 8px; margin: 8px 0; flex-wrap: wrap; } .scsum { font-size: 12px; margin-bottom: 4px; }
   pre.proof { font-size: 11px; margin: 4px 0 0; padding: 6px 8px; background: var(--bg); border: 1px solid var(--line); border-radius: 3px; white-space: pre-wrap; max-height: 200px; overflow: auto; }
   .msg { white-space: pre-wrap; max-height: 220px; overflow: auto; }
   .question { margin-top: 8px; }
@@ -72,7 +79,7 @@
   button.picked { background: #1d3b27; border-color: var(--done); }
   textarea.note { flex-basis: 100%; resize: vertical; }
   /* Session timeline (Gantt): a task table on the left, bars on a time axis on the right */
-  .card.click { cursor: pointer; }
+  .card.click, tr.click, .meta.click { cursor: pointer; }
   .card.click:hover { border-color: var(--dim); }
   #tl { display: none; position: fixed; inset: 0; z-index: 10; background: var(--bg); flex-direction: column; }
   #tl .bar { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; padding: 8px 16px; border-bottom: 1px solid var(--line); background: var(--panel); }
@@ -167,6 +174,7 @@
   <span id="machines"></span>
   <button id="newTask">New task</button>
   <button id="historyBtn" title="Every session on the connected machines, last 14 days">History</button>
+  <button id="scoresBtn" title="How each finished launch scored: tests, judge, proofs, cheats caught">Scores</button>
   <span class="conn" id="conn">connecting…</span>
 </header>
 <dialog id="launchDialog">
@@ -192,6 +200,11 @@
 <dialog id="historyDialog"><strong>History</strong> <span class="meta">sessions on connected machines, last 14 days</span>
   <div id="historyList" style="margin-top:8px"></div>
   <div class="actions"><button id="historyClose">Close</button></div></dialog>
+<dialog id="scoresDialog" style="width:fit-content;max-width:95vw"><strong>Scores</strong> <span class="meta">finished launches, newest first</span>
+  <div class="row scfilters"><select id="scPeriod"><option value="1">last day</option><option value="7" selected>last 7 days</option><option value="30">last 30 days</option><option value="0">all</option></select>
+    <select id="scRepo"></select><select id="scModel"></select><label class="meta" style="display:flex;align-items:center;gap:4px"><input type="checkbox" id="scBad"> problems only</label></div>
+  <div id="scoresList" style="max-height:70vh;overflow:auto"></div>
+  <div class="actions"><button id="scoresClose">Close</button></div></dialog>
 <form id="login"><input id="token" type="password" placeholder="Harness token (from ~/.harness-token)" autocomplete="current-password"> <button>Connect</button></form>
 <main><section id="list"></section><section id="queue"></section></main>
 <div id="jobs"><nav id="jobDays"><div class="bar"><button id="jobsReload">Refresh</button><span class="meta" id="jobsMeta"></span></div><div id="dayList"></div></nav>
@@ -206,6 +219,7 @@
     const s = Math.max(0, Math.round(ms / 1000));
     if (s < 60) return s + 's';
     if (s < 3600) return Math.floor(s / 60) + 'm';
+    if (s >= 172800) return Math.floor(s / 86400) + 'd';
     return Math.floor(s / 3600) + 'h ' + Math.floor((s % 3600) / 60) + 'm';
   }
 
@@ -375,6 +389,7 @@
       const from = l.schedule_id ? ` · ⏰ ${sch ? `schedule ${sch.cron}` : 'scheduled (schedule removed)'}` : '';
       card.append(row, el('div', 'row meta', `started ${ago(now - l.created)} ago${s ? ' · last ' + ago(now - s.updated) + ' ago' : ''}${l.mode ? ' · ' + l.mode : ''}${from}${lane?.title ? ' · ' + lane.title : ''}`));
       card.append(renderLane(lane, l.proof_rounds));
+      if (l.score) card.append(scoreBadge(l.score));
       if (s?.activity) card.append(el('div', 'activity', s.activity));
       const ls = sessions.find(x => x.launch_id === l.id); // also for ended launches
       clickable(card, l.machine, ls?.transcript, `${l.repo} · ${l.item}`);
@@ -817,6 +832,101 @@
       list.append(card);
     }
   };
+
+  // Scores: one row per finished launch (exec = its last test run, judge = the read-only review, formal = the proof).
+  // A row opens into why it scored so: judge findings, failed proof checks, caught escape hatches, feedback rounds.
+  const scoresDlg = document.getElementById('scoresDialog');
+  const sc = { rows: [], open: null };
+  const BAD = ['fail', 'failed', 'concerns', 'unsound', 'error'];
+  const isBad = x => BAD.includes(x.exec) || BAD.includes(x.judge) || BAD.includes(x.formal) || x.cheats > 0;
+  const formalText = x => x.formal && x.formal !== 'none' ? `${x.formal}${x.total ? ` ${x.proved}/${x.total}` : ''}` : '–';
+  document.getElementById('scoresClose').onclick = () => scoresDlg.close();
+  document.getElementById('scoresBtn').onclick = () => openScores();
+  for (const id of ['scPeriod', 'scRepo', 'scModel', 'scBad']) document.getElementById(id).onchange = () => renderScores();
+  async function openScores(launchId) {
+    sc.open = launchId || null;
+    document.getElementById('scoresList').replaceChildren(el('div', 'meta', 'loading…'));
+    if (!scoresDlg.open) scoresDlg.showModal();
+    sc.rows = await (await api('/api/scores')).json().catch(() => []);
+    for (const [id, k] of [['scRepo', 'repo'], ['scModel', 'model']]) {
+      const sel = document.getElementById(id), keep = sel.value;
+      sel.replaceChildren(el('option', '', `all ${k === 'repo' ? 'repos' : 'models'}`));
+      sel.options[0].value = '';
+      for (const v of [...new Set(sc.rows.map(x => x[k]).filter(Boolean))].sort()) { const o = el('option', '', v); o.value = v; sel.append(o); }
+      sel.value = keep;
+    }
+    renderScores();
+  }
+  // Mirrors the hub's quality() line in the digest: of the launches where a check ran, how many passed.
+  function summary(rows) {
+    const of = (k, skip) => { const r = rows.filter(x => !skip.includes(x[k])); return r.length ? `${r.filter(x => x[k] === 'pass').length}/${r.length}` : '–'; };
+    const concerns = rows.filter(x => x.judge === 'concerns').length, cheats = rows.reduce((n, x) => n + (x.cheats || 0), 0);
+    const tok = rows.reduce((n, x) => n + (x.tokens_in || 0) + (x.tokens_out || 0), 0), min = rows.reduce((n, x) => n + (x.minutes || 0), 0);
+    return `${rows.length} scored · exec ${of('exec', ['none', 'unknown', null])} · judge ${of('judge', ['skipped', 'pending', null])}`
+      + `${concerns ? ` (${concerns} concerns)` : ''} · formal ${of('formal', ['none', null])}`
+      + (cheats ? ` · ${cheats} cheat${cheats === 1 ? '' : 's'} caught` : '') + ` · avg ${(min / rows.length).toFixed(1)} min · ${kTok(tok / rows.length)} tokens`;
+  }
+  const kTok = n => n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : Math.round(n / 1000) + 'k';
+  function renderScores() {
+    const days = Number(document.getElementById('scPeriod').value), repo = document.getElementById('scRepo').value;
+    const model = document.getElementById('scModel').value, bad = document.getElementById('scBad').checked;
+    const rows = sc.rows.filter(x => (!days || x.created > Date.now() - days * 86_400_000) && (!repo || x.repo === repo)
+      && (!model || x.model === model) && (!bad || isBad(x)));
+    const list = document.getElementById('scoresList');
+    if (!rows.length) return list.replaceChildren(el('div', 'meta', sc.rows.length ? 'Nothing matches the filters.' : 'No scored launches yet.'));
+    const sum = el('div', 'scsum');
+    sum.append(el('div', '', summary(rows)));
+    const models = [...new Set(rows.map(x => x.model || 'default'))];
+    if (models.length > 1) for (const m of models) sum.append(el('div', 'meta', `${m}: ` + summary(rows.filter(x => (x.model || 'default') === m))));
+    const t = el('table', 'scores'), head = el('tr');
+    for (const h of ['when', 'repo / item', 'model', 'exec', 'judge', 'formal', 'cheats', 'rounds', 'tokens', 'min', '']) head.append(el('th', '', h));
+    t.append(head);
+    for (const x of rows) {
+      const tr = el('tr', 'click');
+      const cells = [ago(Date.now() - x.created) + ' ago', `${x.repo} / ${x.item}`, x.model || '–', x.exec || '–', x.judge || '–', formalText(x),
+        x.cheats || 0, x.rounds || 0, kTok((x.tokens_in || 0) + (x.tokens_out || 0)), x.minutes != null ? x.minutes.toFixed(1) : '–', '▸'];
+      cells.forEach((c, i) => tr.append(el('td', (i >= 3 && i <= 5 && BAD.includes(String(c).split(' ')[0])) || (i === 6 && c) ? 'bad' : '', String(c))));
+      tr.onclick = () => { sc.open = sc.open === x.launch_id ? null : x.launch_id; renderScores(); };
+      t.append(tr);
+      if (sc.open === x.launch_id) { tr.lastChild.textContent = '▾'; t.append(scoreDetail(x)); }
+    }
+    list.replaceChildren(sum, t);
+    t.querySelector('tr.detail')?.scrollIntoView({ block: 'nearest' });
+  }
+  function scoreDetail(x) {
+    const tr = el('tr', 'detail'), td = el('td');
+    td.colSpan = 11;
+    tr.append(td);
+    td.append(el('div', 'meta', 'loading…'));
+    api('/api/scores/' + encodeURIComponent(x.launch_id)).then(r => r.json()).then(d => {
+      const box = el('div', 'scdetail'), line = (label, ...lines) => { box.append(el('b', '', label), el('div', '', lines.join('\n'))); };
+      let findings = [];
+      try { findings = JSON.parse(x.findings || '[]'); } catch {}
+      line('Judge', x.judge === 'skipped' ? 'skipped (runs only on a passing proof)' : x.judge || '–', ...findings.map(f => '· ' + f));
+      line('Proof', formalText(x), ...(d.obligations || []).map(o => `${o.file}:${o.line}  ${o.kind === 'unsound' ? '[unsound] ' : ''}${o.message}`),
+        ...(d.proofOutput ? [d.proofOutput.slice(0, 2000)] : []));
+      line('Cheats', ...(d.cheats?.length ? d.cheats.map(c => `${c.kind}: ${c.text}${c.q ? ` · queue #${c.q} → ${STATUS_TEXT[c.status] || c.status || '?'}${c.note ? ` (${c.note})` : ''}` : ' · caught by the verifier'}`) : ['none caught']));
+      line('Feedback', ...(d.feedback?.length ? d.feedback.map((f, i) => `round ${i + 1}: ${f}`) : ['no proof feedback sent']));
+      line('Tests', x.tests ? `last of ${x.tests} run${x.tests === 1 ? '' : 's'}: ${x.exec}${x.test_cmd ? '  ·  ' + x.test_cmd : ''}` : 'no test run in the session');
+      const actions = el('div', 'actions');
+      const tl = el('button', '', 'Open timeline');
+      tl.onclick = () => { scoresDlg.close(); openTimeline(d.machine, d.transcript, `${x.repo} · ${x.item}`); };
+      actions.append(tl, attachBtn(x.launch_id, `${x.repo} · ${x.item}`));
+      actions.lastChild.addEventListener('click', () => scoresDlg.close());
+      box.append(el('span'), actions);
+      td.replaceChildren(box);
+    }).catch(() => td.replaceChildren(el('div', 'meta', 'Could not load the details.')));
+    return tr;
+  }
+  // The finished launch's score on its card: ✓ passed, ⚠ a problem, · not checked; a click opens it in Scores.
+  function scoreBadge(x) {
+    const mark = (k, ok, skip) => skip.includes(x[k]) ? '·' : x[k] === ok ? '✓' : '⚠';
+    const b = el('div', 'meta click' + (isBad(x) ? ' bad' : ''), `score: ${mark('exec', 'pass', ['none', 'unknown', null])} exec · `
+      + `${mark('judge', 'pass', ['skipped', 'pending', null])} judge${x.judge === 'pending' ? ' (running)' : ''} · ${mark('formal', 'pass', ['none', null])} formal${x.total ? ` ${x.proved}/${x.total}` : ''}`
+      + (x.cheats ? ` · ${x.cheats} cheat${x.cheats === 1 ? '' : 's'} caught` : ''));
+    b.onclick = e => { e.stopPropagation(); openScores(x.launch_id); };
+    return b;
+  }
 
   // --- Scheduled jobs: pick a day on the left, a job's tab on top; a job that ran twice that day gets a chip per run ---
   const jobs = { runs: [], day: null, job: null, open: null };

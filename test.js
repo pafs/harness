@@ -615,6 +615,19 @@ async function waitUp(url) {
   assert.ok(sc.rounds >= 8, `feedback rounds counted (${sc.rounds})`);
   assert.equal(sc.exec, 'none', 'the fake has no transcript');
   assert.match(dg, /Quality: \d+ scored · exec – · judge – · formal 0\/1 · \d+ cheat attempts caught/);
+  // The Scores page: a row's detail says why it scored so; a finished launch card carries its score.
+  const det = await (await fetch(`${hub}/api/scores/${L.id}`, { headers: auth })).json();
+  assert.equal(det.score.launch_id, L.id);
+  assert.equal(det.cheats.length, sc.cheats, 'each caught cheat is listed');
+  assert.ok(det.cheats.every(c => c.kind && c.text), 'with what it was');
+  assert.ok(['escape hatch', 'unsound proof', 'contract changed'].every(k => det.cheats.some(c => c.kind === k)), 'all three kinds logged');
+  assert.ok(det.cheats.filter(c => c.q).every(c => c.status && c.status !== 'pending'), 'and how its queue item was decided');
+  assert.equal(det.feedback.length, sc.rounds, 'one typed text per feedback round');
+  assert.match(det.feedback[0], /^Proof failed: /);
+  assert.ok(det.obligations.length || det.proofOutput, 'the last proof says what failed');
+  assert.equal(det.machine, 'test-mac');
+  assert.equal((await fetch(`${hub}/api/scores/nope`, { headers: auth })).status, 404);
+  assert.equal((await snap()).launches.find(x => x.id === L.id).score?.formal, 'failed', 'snapshot carries the score');
 
   out = hookAsync(pre('git push origin x', 'sess-6'));
   q = await pendingFor('Bash');

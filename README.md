@@ -179,6 +179,8 @@ Leave **Repo** empty for a plain session in the machine's repos folder (`C:\proj
 
 The row also records the cheat attempts caught (escape hatches the policy stopped, unsound proofs, contract changes), the feedback rounds, the tokens and the minutes. The digest gets a line such as `Quality: 9 scored · exec 8/9 · judge 7/8 (1 concerns) · formal 9/9 · 1 cheat attempt caught`. Set `HARNESS_JUDGE=off` to skip the judge.
 
+In the app, **Scores** lists the scored launches with filters (period, repo, model, problems only) and a summary per model. Each row opens to show why it scored as it did: the judge's findings, the failed proof checks, each cheat caught and how it was decided, the text of each feedback round, and the last test command (`GET /api/scores/<launch>`). A finished launch card shows its score in one line, such as `score: ✓ exec · ⚠ judge · ✓ formal 3/3`.
+
 **Benchmark:** `node bench.js [--model haiku] [--label name] [--only a,b]` runs the 20 Dafny tasks in `bench/tasks`, one agent at a time. Each task folder holds:
 - `task.md`, the task description;
 - `spec.dfy`, the contracts with empty bodies, pinned from the start;

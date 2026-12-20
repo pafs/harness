@@ -49,7 +49,8 @@ for (const sql of ['ALTER TABLE queue ADD COLUMN tg_msg INTEGER', 'ALTER TABLE q
   'ALTER TABLE sessions ADD COLUMN transcript TEXT', 'ALTER TABLE launches ADD COLUMN proof_wait TEXT',
   'ALTER TABLE launches ADD COLUMN proof_rounds INTEGER', 'ALTER TABLE launches ADD COLUMN contracts TEXT',
   'ALTER TABLE launches ADD COLUMN model TEXT', 'ALTER TABLE launches ADD COLUMN cheats INTEGER',
-  'ALTER TABLE launches ADD COLUMN feedback_total INTEGER']) try { db.exec(sql); } catch {} // columns added after M2
+  'ALTER TABLE launches ADD COLUMN feedback_total INTEGER', 'ALTER TABLE launches ADD COLUMN proof_log TEXT', 'ALTER TABLE launches ADD COLUMN cheat_log TEXT',
+  'ALTER TABLE scores ADD COLUMN test_cmd TEXT']) try { db.exec(sql); } catch {} // columns added after M2
 const DONE_MS = Number(process.env.HARNESS_TG_DONE_MIN || 2) * 60_000; // ping when a turn this long finishes
 // A failed proof goes back to the agent this many times before it waits for me (0: always wait for me).
 const PROVE_ROUNDS = Number(process.env.HARNESS_PROVE_ROUNDS ?? 3);
@@ -57,7 +58,9 @@ const PROVE_WAIT_MS = Number(process.env.HARNESS_PROVE_WAIT_MIN || 6) * 60_000; 
 const FEEDBACK = 'Proof failed:'; // prompts the hub types; they don't reset the rounds
 const JUDGE_ON = process.env.HARNESS_JUDGE !== 'off'; // the read-only judge after a green proof (M10)
 // A cheat attempt (M10 score): an escape hatch the policy stopped, an unsound proof, or a changed contract.
-const cheat = id => id && db.prepare('UPDATE launches SET cheats = COALESCE(cheats, 0) + 1 WHERE id = ?').run(id);
+// Counts a caught cheat and logs what it was (q: the queue item that decided it, if any) for the Scores page.
+const cheat = (id, kind, text, q = null) => id && db.prepare(`UPDATE launches SET cheats = COALESCE(cheats, 0) + 1,
+  cheat_log = json_insert(COALESCE(cheat_log, '[]'), '$[#]', json(?)) WHERE id = ?`).run(JSON.stringify({ at: Date.now(), kind, text, q }), id);
 
 // Hook event name -> session status. Unknown events only log.
 const STATUS = {
@@ -174,7 +177,7 @@ function enqueue({ machine, kind, why, event: e }) {
     : activityOf({ ...e, hook_event_name: 'PreToolUse' });
   const id = insertItem({ session_id: e.session_id, machine, kind, tool: e.tool_name, summary, input: e.tool_input,
     why, cwd: e.cwd, launch_id: launchId });
-  if (why === 'proof escape hatch') cheat(launchId);
+  if (why === 'proof escape hatch') cheat(launchId, 'escape hatch', `${e.tool_name}: ${summary}`, id);
   const stage = kind === 'policy' && grantFor(launchId, machine, why, e);
   if (stage) decideItem.run('allow', `batch grant: ${stage} approved`, null, Date.now(), id); // shown in the queue history
   else tg.queued(getItem.get(id));
@@ -272,8 +275,10 @@ function settleProof(l) {
     setLaunch(l.id, { proof_rounds: rounds + 1, feedback_total: (l.feedback_total || 0) + 1 });
     const open = p.failed + p.timeout, total = p.proved + open, unsound = p.unsound || 0;
     const what = [open && `${open} of ${total} obligations`, unsound && `${unsound} unsound (escape hatch or vacuous)`].filter(Boolean).join(', ');
-    toRunner(l.machine, { t: 'type', id: l.id, text: `${FEEDBACK} ${what} (round ${rounds + 1} of ${PROVE_ROUNDS}). Details: .harness/proof.md. `
-      + (unsound ? 'Prove it without assume, {:axiom} or {:verify false}; ' : 'Fix the code or the proof; ') + 'do not change requires/ensures.' });
+    const text = `${FEEDBACK} ${what} (round ${rounds + 1} of ${PROVE_ROUNDS}). Details: .harness/proof.md. `
+      + (unsound ? 'Prove it without assume, {:axiom} or {:verify false}; ' : 'Fix the code or the proof; ') + 'do not change requires/ensures.';
+    setLaunch(l.id, { proof_log: JSON.stringify([...JSON.parse(l.proof_log || '[]'), text]) }); // shown on the Scores page
+    toRunner(l.machine, { t: 'type', id: l.id, text });
     return true;
   }
   if (p.status === 'passed') setLaunch(l.id, { proof_rounds: 0 });
@@ -311,14 +316,15 @@ function offerContract(l, lane, pin) {
   const key = pin && contractKey(pin.contracts);
   for (const q of pending) if (JSON.parse(q.input).key !== key) decide(q.id, 'expired', pin ? 'the contract changed again' : 'no longer pending');
   if (!pin || pending.some(q => JSON.parse(q.input).key === key)) return;
-  if (!pin.first) cheat(l.id);
   const label = `PROVE-${lane.n ?? l.item}`;
   const summary = pin.first ? `The proof checks these ${pin.contracts.length} clauses. Approve them as the contract:\n${pin.contracts.map(c => '• ' + c).join('\n')}`
     : `Approved contract changed:\n${[...pin.removed.map(c => '− ' + c), ...pin.added.map(c => '+ ' + c)].join('\n')}`;
-  tg.queued(getItem.get(insertItem({ session_id: l.session_id, machine: l.machine, kind: 'contract',
+  const q = insertItem({ session_id: l.session_id, machine: l.machine, kind: 'contract',
     summary: summary.length > 3000 ? summary.slice(0, 3000) + "…" : summary, input: { key, contracts: pin.contracts },
     why: pin.first ? `${label} contract to approve (${pin.contracts.length} clauses)` : `${label} contract changed (+${pin.added.length} −${pin.removed.length})`,
-    cwd: l.cwd, launch_id: l.id })));
+    cwd: l.cwd, launch_id: l.id });
+  if (!pin.first) cheat(l.id, 'contract changed', [...pin.removed.map(c => '− ' + c), ...pin.added.map(c => '+ ' + c)].join('; '), q);
+  tg.queued(getItem.get(q));
 }
 
 // "❌ PROVE-4821 12/14: a postcondition could not be proved (Sort.dfy:18)"
@@ -357,7 +363,8 @@ function onLane(l, lane) {
     // One ping per finished run (each has its own `at`; a run only starts when the files changed).
     // A run a stopped agent waits on pings through its reply item instead, or not at all while the
     // failure goes back to the agent.
-    if (p && p.unsound && p.at !== pp?.at) cheat(l.id);
+    if (p && p.unsound && p.at !== pp?.at) cheat(l.id, 'unsound proof', (p.obligations || []).filter(o => o.kind === 'unsound')
+      .map(o => `${o.file}:${o.line} ${o.message}`).join('; ') || `${p.unsound} unsound`);
     const settled = p && p.status !== 'running' && settleProof(getLaunch.get(l.id));
     if (p && p.status !== 'running' && p.at !== pp?.at && !settled) tg.notify(`${proofLine(`PROVE-${lane.n ?? l.item}`, p)} · ${l.repo} ${l.item}`);
     for (const [k, st] of Object.entries(lane.stages)) {
@@ -405,7 +412,8 @@ function snapshot() {
       : waiting.has(s.id) ? { ...s, status: 'needs_input' } : s));
   for (const m of machines) m.connected = runners.has(m.name);
   const launches = db.prepare(`SELECT * FROM launches WHERE status IN ('starting', 'running') OR updated > ?
-    ORDER BY created DESC LIMIT 50`).all(now - 86_400_000);
+    ORDER BY created DESC LIMIT 50`).all(now - 86_400_000)
+    .map(l => ({ ...l, score: getScore.get(l.id) || null }));
   const schedules = db.prepare('SELECT * FROM schedules ORDER BY id').all();
   return { machines, sessions, queue, launches, schedules, defaultMachine: machineFor(''), started: STARTED, now };
 }
@@ -586,6 +594,17 @@ function finish(id, code, error) {
 // purpose since each one fails differently: exec (its last test run), judge (a fresh read-only review,
 // only once the proof is green) and formal (the proof against the pinned contract).
 const setScore = (id, f) => db.prepare(`UPDATE scores SET ${Object.keys(f).map(k => `${k} = ?`).join(', ')} WHERE launch_id = ?`).run(...Object.values(f), id);
+const getScore = db.prepare('SELECT * FROM scores WHERE launch_id = ?');
+// Why a launch scored as it did: the score, the failed proof checks, the caught escape hatches and the feedback rounds.
+function scoreDetail(id) {
+  const score = getScore.get(id), l = getLaunch.get(id);
+  if (!score || !l) return null;
+  const proof = l.lane ? JSON.parse(l.lane)?.proof : null;
+  const cheats = JSON.parse(l.cheat_log || '[]').map(c => ({ ...c, ...(c.q && { status: getItem.get(c.q)?.status, note: getItem.get(c.q)?.note }) }));
+  const s = l.session_id && getSession.get(l.session_id);
+  return { score, obligations: proof?.obligations || [], proofOutput: proof?.obligations?.length ? null : proof?.output || null, cheats,
+    feedback: JSON.parse(l.proof_log || '[]'), machine: l.machine, transcript: s?.transcript || null };
+}
 async function scoreLaunch(id) {
   const l = getLaunch.get(id);
   const p = l.lane ? JSON.parse(l.lane)?.proof : null;
@@ -599,7 +618,7 @@ async function scoreLaunch(id) {
   if (s?.transcript) {
     try {
       const t = await askRunner(l.machine, { t: 'score', file: s.transcript });
-      setScore(id, { exec: t.exec, tests: t.tests, tokens_in: t.tokens.input, tokens_out: t.tokens.output });
+      setScore(id, { exec: t.exec, tests: t.tests, test_cmd: t.cmd || null, tokens_in: t.tokens.input, tokens_out: t.tokens.output });
     } catch (err) { setScore(id, { exec: 'unknown' }); console.warn(`[hub] score transcript ${id}: ${err.message}`); }
   } else setScore(id, { exec: 'none' });
   if (formal === 'pass' && JUDGE_ON) {
@@ -812,6 +831,8 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, one ? db.prepare('SELECT * FROM scores WHERE launch_id = ?').all(one)
         : db.prepare('SELECT * FROM scores ORDER BY created DESC LIMIT 200').all());
     }
+    const sd = url.match(/^\/api\/scores\/([\w-]+)$/);
+    if (sd && req.method === 'GET') { const d = scoreDetail(sd[1]); return d ? json(res, 200, d) : json(res, 404, { error: 'not scored' }); }
     const k = url.match(/^\/api\/launch\/([\w-]+)\/kill$/);
     if (k && req.method === 'POST') return kill(getLaunch.get(k[1])) ? json(res, 200, { ok: true }) : json(res, 409, { error: 'not running' });
     if (req.method === 'POST' && url === '/api/schedules') return json(res, 200, addSchedule(await body(req)));
