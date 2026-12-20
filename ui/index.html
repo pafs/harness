@@ -390,6 +390,7 @@
       const row = el('div', 'row');
       row.append(el('span', 'title', `${l.repo} · ${l.item}`), el('span', 'meta', l.machine));
       if (l.branch) row.append(el('span', 'meta', '⎇ ' + l.branch));
+      if (l.resumed) row.append(el('span', 'meta', `🔁 resumed${l.resumed > 1 ? ` ×${l.resumed}` : ''}`));
       row.append(el('span', 'status right', st ? (item ? 'needs you' : LABELS[st] || st) : l.status));
       const lane = l.lane ? JSON.parse(l.lane) : null, grants = JSON.parse(l.grants || '[]');
       const sch = l.schedule_id && schedules.find(x => x.id === l.schedule_id);

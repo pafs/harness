@@ -4,6 +4,7 @@
 Set-Location $PSScriptRoot
 
 # Stop any running hub or runner (not only the ones this script started: a pid file can be stale).
+# ptyhost.js is left running: it owns the agents' terminals, so they survive this restart.
 Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
   Where-Object { $_.CommandLine -match '\b(hub|runner)\.js' } |
   ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
@@ -36,6 +37,9 @@ if (-not (Get-Command claude -ErrorAction SilentlyContinue)) { $env:Path += ";$H
 $run = @{ WindowStyle = 'Hidden'; PassThru = $true }
 $hub = Start-Process node -ArgumentList 'hub.js' -RedirectStandardOutput hub.log -RedirectStandardError hub.err.log @run
 $env:HARNESS_HUB = "http://${ip}:7800"
+# ptyhost.js holds the agents' terminals; it is started once and only a reboot ends it.
+$ptyhost = Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -match '\bptyhost\.js' }
+if (-not $ptyhost) { Start-Process node -ArgumentList 'ptyhost.js' -RedirectStandardOutput ptyhost.log -RedirectStandardError ptyhost.err.log @run | Out-Null }
 $runner = Start-Process node -ArgumentList 'runner.js' -RedirectStandardOutput runner.log -RedirectStandardError runner.err.log @run
 Set-Content harness.pids "$($hub.Id)`n$($runner.Id)"
 Write-Host "Hub on http://${ip}:7800 (pid $($hub.Id)), runner $env:COMPUTERNAME (pid $($runner.Id))"

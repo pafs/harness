@@ -10,6 +10,8 @@ const timeline = require('./timeline');
 const reports = require('./reports');
 const verify = require('./verify');
 const mirror = require('./mirror');
+const ptyhost = require('./ptyhost');
+const net = require('node:net');
 
 const home = os.homedir();
 const ROOTS = (process.env.HARNESS_REPOS || path.join(home, 'projects'))
@@ -31,6 +33,83 @@ const LANE_MS = Number(process.env.HARNESS_LANE_MS || 10_000); // how often sdlc
 const ptys = new Map(); // launch id -> pty
 const work = new Map(); // launch id -> { cwd, item, last, proof, proving } for lane reports
 const ITEM_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const BUFFER = 256 * 1024;
+const bufs = new Map(); // launch id -> recent output, for the hub after it (or this runner) restarts
+
+// Terminals live in ptyhost (M12), so a runner restart doesn't end them. With HARNESS_PTYHOST=off, or
+// when it can't be started, they live in this process as before (a runner restart ends them).
+const host = { sock: null, ok: false, procs: new Map() }; // procs: id -> proxy with node-pty's API
+const hostSend = m => { if (host.sock && !host.sock.destroyed) host.sock.write(JSON.stringify(m) + '\n'); };
+function hostPty(id, file, args, opts, meta) {
+  const data = [], exit = [];
+  const p = { pid: null, write: d => hostSend({ t: 'write', id, data: d }), resize: (cols, rows) => hostSend({ t: 'resize', id, cols, rows }),
+    kill: () => hostSend({ t: 'kill', id }), onData: cb => data.push(cb), onExit: cb => exit.push(cb),
+    emitData: d => data.forEach(cb => cb(d)), emitExit: code => exit.forEach(cb => cb({ exitCode: code })) };
+  host.procs.set(id, p);
+  if (file) hostSend({ t: 'spawn', id, file, args, opts, meta });
+  return p;
+}
+const spawnPty = (id, file, args, opts, meta) => (host.ok ? hostPty(id, file, args, opts, meta) : pty.spawn(file, args, opts));
+function onHost(m) {
+  const p = host.procs.get(m.id);
+  if (!p) return;
+  if (m.t === 'data') p.emitData(m.data);
+  else if (m.t === 'spawned') p.pid = m.pid;
+  else if (m.t === 'exit') {
+    host.procs.delete(m.id);
+    if (m.error) console.warn(`[runner] ${m.id}: ${m.error}`);
+    p.emitExit(m.code);
+  }
+}
+// Resolves with ptyhost's list ({ ptys, exited }) once connected, or null when the terminals stay here.
+function connectHost() {
+  if (process.env.HARNESS_PTYHOST === 'off') return Promise.resolve(null);
+  return new Promise(resolve => {
+    let started = false, tries = 0, restarted = false;
+    const attempt = () => {
+      const sock = net.connect(ptyhost.sockPath());
+      let rest = '', listed = false;
+      sock.setEncoding('utf8');
+      sock.on('connect', () => sock.write(JSON.stringify({ t: 'attach' }) + '\n'));
+      sock.on('data', d => {
+        const lines = (rest + d).split('\n');
+        rest = lines.pop();
+        for (const l of lines) {
+          let m;
+          try { m = JSON.parse(l); } catch { continue; }
+          if (listed) { onHost(m); continue; }
+          listed = true;
+          if (m.version !== ptyhost.VERSION && !m.ptys.length && !restarted) { // an idle ptyhost from older code
+            restarted = true; started = false;
+            sock.write(JSON.stringify({ t: 'quit' }) + '\n');
+            sock.destroy();
+            return setTimeout(attempt, 300);
+          }
+          host.sock = sock; host.ok = true;
+          resolve(m);
+        }
+      });
+      sock.on('error', () => {
+        if (listed) return;
+        if (!started) {
+          started = true;
+          require('node:child_process').spawn(process.execPath, [path.join(__dirname, 'ptyhost.js')],
+            { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+        }
+        if (++tries > 25) { console.warn('[runner] ptyhost did not start: terminals live in the runner'); return resolve(null); }
+        setTimeout(attempt, 200);
+      });
+      // ponytail: if ptyhost itself dies, its terminals died too; new ones live in the runner until it restarts.
+      sock.on('close', () => {
+        if (host.sock !== sock) return;
+        host.sock = null; host.ok = false;
+        console.warn('[runner] lost ptyhost: its terminals ended');
+        for (const id of [...host.procs.keys()]) onHost({ t: 'exit', id, code: 1, error: 'ptyhost exited' });
+      });
+    };
+    attempt();
+  });
+}
 
 const git = (cwd, ...args) => new Promise((resolve, reject) =>
   execFile('git', ['-C', cwd, ...args], { timeout: 120_000 }, (err, out, errOut) =>
@@ -145,6 +224,24 @@ function start({ hub, token, machine }) {
   let ws = null, backoff = 1000;
   api.reconnect = () => ws?.close();
   const send = msg => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg)); };
+  const out = (id, data) => { bufs.set(id, ((bufs.get(id) || '') + data).slice(-BUFFER)); send({ t: 'out', id, data }); };
+  const ended = id => { ptys.delete(id); work.delete(id); bufs.delete(id); };
+  // Terminals that outlived the last runner: adopted as they are; their exits while it was away go to the hub first.
+  const pendingExits = [];
+  const ready = connectHost().then(list => {
+    if (!list) return;
+    pendingExits.push(...list.exited);
+    for (const x of list.ptys) {
+      const p = hostPty(x.id);
+      p.pid = x.pid;
+      bufs.set(x.id, x.buffer);
+      ptys.set(x.id, p);
+      if (x.meta.kind === 'launch') work.set(x.id, { cwd: x.meta.cwd, item: x.meta.item, last: null });
+      p.onData(data => out(x.id, data));
+      p.onExit(({ exitCode }) => { reportLanes(); ended(x.id); send({ t: 'exit', id: x.id, code: exitCode }); });
+    }
+    if (list.ptys.length) console.log(`[runner] ptyhost: ${list.ptys.length} terminal(s) carried over`);
+  });
 
   // resume: a session id to carry on (`claude --resume`) in the launch's folder, after a pause or a reboot.
   async function launch({ id, repo, item, mode, prompt, model, resume, cols = 120, rows = 32 }) {
@@ -159,12 +256,12 @@ function start({ hub, token, machine }) {
       else if (prompt || repo) args.push(prompt || `/${sdlc.PLUGIN}:sdlc ${item}`);
       const env = { ...process.env, HARNESS_LAUNCH_ID: id };
       for (const k of STRIP_ENV) delete env[k];
-      const p = pty.spawn(CLAUDE, args, { name: 'xterm-256color', cols, rows, cwd, env });
+      const p = spawnPty(id, CLAUDE, args, { name: 'xterm-256color', cols, rows, cwd, env }, { kind: 'launch', cwd, item });
       ptys.set(id, p);
       work.set(id, { cwd, item, last: null });
       let early = '', trusted = false;
       p.onData(data => {
-        send({ t: 'out', id, data });
+        out(id, data);
         if (trusted || early.length > 200_000) return;
         early += data.replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, ' ');
         if (TRUST_RE.test(early)) {
@@ -172,7 +269,7 @@ function start({ hub, token, machine }) {
           TRUST_KEYS.forEach((k, i) => setTimeout(() => p.write(k), 300 + i * 300));
         }
       });
-      p.onExit(({ exitCode }) => { reportLanes(); ptys.delete(id); work.delete(id); send({ t: 'exit', id, code: exitCode }); });
+      p.onExit(({ exitCode }) => { reportLanes(); ended(id); send({ t: 'exit', id, code: exitCode }); });
       send({ t: 'launched', id, cwd, branch });
       reportLanes();
     } catch (err) {
@@ -189,7 +286,7 @@ function start({ hub, token, machine }) {
     const env = { ...process.env, HARNESS_LAUNCH_ID: id };
     for (const k of STRIP_ENV) delete env[k];
     let p;
-    try { p = pty.spawn(CLAUDE, args, { name: 'xterm-256color', cols, rows, cwd, env }); } catch (err) {
+    try { p = spawnPty(id, CLAUDE, args, { name: 'xterm-256color', cols, rows, cwd, env }, { kind: 'here', cwd }); } catch (err) {
       client.send(JSON.stringify({ t: 'exit', code: 1, error: String(err.message || err) }));
       return client.close();
     }
@@ -197,9 +294,9 @@ function start({ hub, token, machine }) {
     ptys.set(id, p);
     local.set(id, { client, info });
     const toClient = msg => client.readyState === 1 && client.send(JSON.stringify(msg));
-    p.onData(data => { send({ t: 'out', id, data }); toClient({ t: 'out', data }); });
+    p.onData(data => { out(id, data); toClient({ t: 'out', data }); });
     p.onExit(({ exitCode }) => {
-      ptys.delete(id); local.delete(id);
+      ended(id); local.delete(id);
       send({ t: 'exit', id, code: exitCode });
       toClient({ t: 'exit', code: exitCode });
       client.close();
@@ -333,10 +430,13 @@ function start({ hub, token, machine }) {
       setTimeout(connect, backoff);
       backoff = Math.min(backoff * 2, 5000);
     };
-    sock.onopen = () => {
+    sock.onopen = async () => {
       backoff = 1000;
+      await ready;
+      for (const x of pendingExits.splice(0)) send({ t: 'exit', id: x.id, code: x.code });
       for (const { info } of local.values()) send(info); // hc sessions started while the hub was away
-      send({ t: 'hello', ptys: [...ptys.keys()] });
+      send({ t: 'hello', ptys: [...ptys.keys()], ptyhost: host.ok });
+      for (const [id, data] of bufs) send({ t: 'buffer', id, data }); // the hub's replay buffer after its restart
       for (const w of work.values()) w.last = null;
       reportLanes();
     };

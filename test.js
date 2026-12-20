@@ -16,7 +16,7 @@ const env = {
   HARNESS_TG_TOKEN: 'tg', HARNESS_TG_CHAT: '42', HARNESS_TG_API: 'http://127.0.0.1:17802', HARNESS_TG_DONE_MIN: '0',
   CLAUDE_CONFIG_DIR: path.join(dir, 'claude'), HARNESS_LANE_MS: '200', HARNESS_TICK_MS: '200', HARNESS_REMIND_MIN: '0.02', HARNESS_DIGEST_AT: '',
   HARNESS_REPORTS: path.join(dir, 'reports'), HARNESS_VERIFIERS: path.join(dir, 'verifiers.json'), HARNESS_PROVE_WAIT_MIN: REAL_DAFNY ? '1' : '0.03',
-  HARNESS_MIRROR_DIR: path.join(dir, 'pc-mirror'), HARNESS_MIRROR_YOUNG_MS: '0',
+  HARNESS_MIRROR_DIR: path.join(dir, 'pc-mirror'), HARNESS_MIRROR_YOUNG_MS: '0', HARNESS_PTYHOST: path.join(dir, 'ptyhost.sock'),
 };
 
 // Fake Telegram Bot API: records calls, hands out queued updates to getUpdates.
@@ -771,15 +771,39 @@ async function waitUp(url) {
   other.close();
   await api(`/api/launch/${A.id}/kill`, 'POST');
 
+  // --- M12: the terminals live in ptyhost, so they outlive the runner; after a reboot the agent resumes ---
+  const R12 = await (await launchReq({ machine: 'test-mac', item: 'R-12', prompt: 'long work' })).json();
+  await until(async () => (await snap()).launches.find(x => x.id === R12.id)?.session_id, 'R-12 running');
+  const killProc = p => new Promise(r => { p.on('exit', r); p.kill('SIGKILL'); });
+  await killProc(procs[1]); // the runner
+  start('runner.js');
+  await until(async () => (await snap()).machines.some(x => x.name === 'test-mac' && x.connected), 'runner back');
+  assert.equal((await snap()).launches.find(x => x.id === R12.id).status, 'running', 'the launch survives a runner restart');
+  const rv = new WebSocket(`ws://127.0.0.1:17800/term?id=${R12.id}&token=secret`);
+  let rvOut = '';
+  rv.onmessage = ev => { rvOut += ev.data; };
+  await until(() => rvOut.includes('READY'), 'output from before the restart');
+  rv.send(JSON.stringify({ t: 'input', data: 'z' }));
+  await until(() => rvOut.includes('GOT "z"'), 'typing after the restart reaches it');
+  const hostPid = Number(fs.readFileSync(env.HARNESS_PTYHOST + '.pid', 'utf8')), gone = pid => { try { process.kill(pid, 0); return false; } catch { return true; } };
+  await killProc(procs.at(-1)); // a reboot: the runner and ptyhost both go
+  process.kill(hostPid, 'SIGKILL');
+  await until(() => gone(hostPid), 'ptyhost gone');
+  start('runner.js');
+  await until(() => rvOut.includes('ARGS ["--resume","L-sess"]'), 'after a reboot the agent resumes with claude --resume');
+  await until(async () => (await snap()).launches.find(x => x.id === R12.id).status === 'running', 'resumed launch running');
+  assert.equal((await snap()).launches.find(x => x.id === R12.id).resumed, 1);
+  rv.close();
+  await api(`/api/launch/${R12.id}/kill`, 'POST');
+
   const m = (await snap()).machines.find(x => x.name === 'test-mac');
   assert.ok(m && m.online, 'machine online');
 
-  // Code updates: only Harness's own files, refused while an agent runs on the hub's machine.
+  // Code updates: only Harness's own files. Running agents don't block them: their terminals are in ptyhost.
   const upd = b => api('/api/update', 'POST', b);
   assert.equal((await upd({ files: { 'harness.db': 'eA==' } })).status, 400, 'never the db');
   assert.equal((await upd({ files: { '../x.js': 'eA==' } })).status, 400, 'never outside');
-  assert.match((await (await upd({ files: { 'ui/x.txt': 'eA==' } })).json()).error, /agent\(s\) running on test-mac/);
-  const okUpd = await (await upd({ files: { 'ui/x.txt': 'aGk=' }, force: true })).json();
+  const okUpd = await (await upd({ files: { 'ui/x.txt': 'aGk=' } })).json();
   assert.deepEqual([okUpd.written, okUpd.restart], [1, false]);
   assert.equal(fs.readFileSync(path.join(__dirname, 'ui', 'x.txt'), 'utf8'), 'hi');
   fs.rmSync(path.join(__dirname, 'ui', 'x.txt'));
@@ -815,7 +839,7 @@ async function waitUp(url) {
   await until(async () => (await snap()).launches.find(x => x.id === P.id)?.session_id, 'an agent running on the primary');
 
   const standbyEnv = { ...env, HARNESS_MACHINE: 'standby', HARNESS_RUNNER_PORT: '17803', HARNESS_REPOS: macRepos, CLAUDE_CONFIG_DIR: macClaude,
-    HARNESS_MIRROR_DIR: macMirror, HARNESS_MIRROR_FROM: 'test-mac', HARNESS_MIRROR_HUB_PORT: '17804', HARNESS_MIRROR_AT: '' };
+    HARNESS_MIRROR_DIR: macMirror, HARNESS_MIRROR_FROM: 'test-mac', HARNESS_MIRROR_HUB_PORT: '17804', HARNESS_MIRROR_AT: '', HARNESS_PTYHOST: 'off' };
   fs.mkdirSync(macRepos);
   procs.push(spawn(process.execPath, [path.join(__dirname, 'runner.js')], { env: standbyEnv, stdio: process.env.TEST_VERBOSE ? 'inherit' : 'ignore' }));
   await until(async () => (await snap()).machines.some(x => x.name === 'standby' && x.connected), 'standby runner');
@@ -924,4 +948,6 @@ async function waitUp(url) {
 
   console.log('ok');
 })().catch(err => { console.error(err); process.exitCode = 1; })
-  .finally(() => { procs.forEach(p => p.kill()); tgServer.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  .finally(() => {
+    procs.forEach(p => p.kill());
+    try { process.kill(Number(fs.readFileSync(env.HARNESS_PTYHOST + '.pid', 'utf8'))); } catch {} tgServer.close(); fs.rmSync(dir, { recursive: true, force: true }); });
