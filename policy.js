@@ -38,6 +38,9 @@ function check(e, policy = load()) {
     }
     return r.why;
   }
+  // On the standby machine (M13), a file the next copy would overwrite.
+  const f = input.file_path || input.notebook_path;
+  if (/^(Write|Edit|MultiEdit|NotebookEdit)$/.test(e.tool_name || '') && f && e.cwd) return require('./mirror').guard(path.resolve(e.cwd, f));
   return null;
 }
 

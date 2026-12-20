@@ -9,6 +9,7 @@ const sdlc = require('./sdlc');
 const timeline = require('./timeline');
 const reports = require('./reports');
 const verify = require('./verify');
+const mirror = require('./mirror');
 
 const home = os.homedir();
 const ROOTS = (process.env.HARNESS_REPOS || path.join(home, 'projects'))
@@ -139,11 +140,14 @@ function judge({ cwd, task, model }) {
 
 const api = { reportLanes() {}, verify() { return false; } }; // filled in by start()
 
+// hub: a function, since a takeover (M13) moves the runner to this machine's own hub.
 function start({ hub, token, machine }) {
   let ws = null, backoff = 1000;
+  api.reconnect = () => ws?.close();
   const send = msg => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg)); };
 
-  async function launch({ id, repo, item, mode, prompt, model, cols = 120, rows = 32 }) {
+  // resume: a session id to carry on (`claude --resume`) in the launch's folder, after a pause or a reboot.
+  async function launch({ id, repo, item, mode, prompt, model, resume, cols = 120, rows = 32 }) {
     try {
       if (!ITEM_RE.test(item || '')) throw new Error('item must be letters, digits, . _ -');
       // No repo: a plain session in the first repos folder (C:\\projects, ~/projects), no worktree or branch.
@@ -151,7 +155,8 @@ function start({ hub, token, machine }) {
       const args = [];
       if (mode === 'auto' || mode === 'ask') args.push('--permission-mode', mode === 'ask' ? 'default' : 'auto');
       if (model) args.push('--model', model);
-      if (prompt || repo) args.push(prompt || `/${sdlc.PLUGIN}:sdlc ${item}`);
+      if (resume) args.push('--resume', String(resume));
+      else if (prompt || repo) args.push(prompt || `/${sdlc.PLUGIN}:sdlc ${item}`);
       const env = { ...process.env, HARNESS_LAUNCH_ID: id };
       for (const k of STRIP_ENV) delete env[k];
       const p = pty.spawn(CLAUDE, args, { name: 'xterm-256color', cols, rows, cwd, env });
@@ -289,10 +294,12 @@ function start({ hub, token, machine }) {
   function onMessage(raw) {
     let m;
     try { m = JSON.parse(raw); } catch { return; }
+    // Standby copy (M13): what the standby asks this machine for, through the hub.
+    const MIRROR = String(m.t).startsWith('mirror-') ? { [m.t]: () => mirror.serve(m.t === 'mirror-discover' ? { ...m, claude: CLAUDE } : m) } : {};
     // The hub asks for a session's timeline or the list of recent sessions; transcripts live on this machine.
     // Scheduled-job reports live here too.
     const ASK = { repos: () => listRepos(), history: () => timeline.history(), timeline: () => timeline.build(timeline.resolve(m.file)),
-      reports: () => reports.list(), report: () => reports.read(m.file),
+      reports: () => reports.list(), report: () => reports.read(m.file), ...MIRROR,
       score: () => timeline.score(timeline.resolve(m.file), verify.testsRe()), judge: () => judge(m) };
     if (Object.hasOwn(ASK, m.t)) {
       return Promise.resolve().then(() => ASK[m.t]())
@@ -315,7 +322,7 @@ function start({ hub, token, machine }) {
   }
 
   function connect() {
-    const url = `${hub.replace(/^http/, 'ws')}/runner?machine=${encodeURIComponent(machine)}&token=${encodeURIComponent(token)}`;
+    const url = `${hub().replace(/^http/, 'ws')}/runner?machine=${encodeURIComponent(machine)}&token=${encodeURIComponent(token)}`;
     const sock = ws = new WebSocket(url);
     let retried = false;
     // Node's WebSocket fires only "error" (no "close") when the connect itself fails.
@@ -344,5 +351,6 @@ function start({ hub, token, machine }) {
 const refreshLanes = () => api.reportLanes();
 const here = opts => api.here(opts);
 const prove = id => api.verify(id);
+const reconnect = () => api.reconnect?.();
 
-module.exports = { start, resolveRepo, refreshLanes, listRepos, worktree, here, prove };
+module.exports = { start, resolveRepo, refreshLanes, listRepos, worktree, here, prove, reconnect };

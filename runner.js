@@ -7,6 +7,8 @@ const { execFile } = require('node:child_process');
 
 const PORT = Number(process.env.HARNESS_RUNNER_PORT || 7801);
 const HUB = (process.env.HARNESS_HUB || 'http://127.0.0.1:7800').replace(/\/$/, '');
+const mirror = require('./mirror');
+const hub = () => mirror.hubUrl() || HUB; // this machine's own hub after a takeover (M13)
 const TOKEN = process.env.HARNESS_TOKEN || '';
 const MACHINE = process.env.HARNESS_MACHINE || os.hostname();
 const MAX_QUEUE = 5000;
@@ -41,7 +43,7 @@ async function approval(event, why, kind, cancel) {
   const cancelled = () => cancel.aborted;
   let id;
   try {
-    const r = await fetch(HUB + '/api/queue', {
+    const r = await fetch(hub() + '/api/queue', {
       method: 'POST', headers: { 'content-type': 'application/json', ...auth },
       body: JSON.stringify({ machine: MACHINE, kind: kind === 'question' ? 'question' : 'policy', why, event }), signal: AbortSignal.timeout(5000),
     });
@@ -54,7 +56,7 @@ async function approval(event, why, kind, cancel) {
   const deadline = Date.now() + WAIT_MS;
   while (Date.now() < deadline && !cancelled()) {
     try {
-      const r = await fetch(`${HUB}/api/queue/${id}/wait?s=25`, { headers: auth, signal: AbortSignal.any([cancel, AbortSignal.timeout(35_000)]) });
+      const r = await fetch(`${hub()}/api/queue/${id}/wait?s=25`, { headers: auth, signal: AbortSignal.any([cancel, AbortSignal.timeout(35_000)]) });
       const item = await r.json();
       if (item.status && item.status !== 'pending') return item;
     } catch {
@@ -63,7 +65,7 @@ async function approval(event, why, kind, cancel) {
     }
   }
   const note = cancelled() ? 'agent cancelled the call' : 'no answer in time';
-  await fetch(`${HUB}/api/queue/${id}/decide`, {
+  await fetch(`${hub()}/api/queue/${id}/decide`, {
     method: 'POST', headers: { 'content-type': 'application/json', ...auth },
     body: JSON.stringify({ status: 'expired', note }), signal: AbortSignal.timeout(5000),
   }).catch(() => {});
@@ -71,7 +73,7 @@ async function approval(event, why, kind, cancel) {
 }
 
 function post(pathname, payload) {
-  return fetch(HUB + pathname, {
+  return fetch(hub() + pathname, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...auth },
     body: JSON.stringify(payload),
@@ -135,6 +137,13 @@ const server = http.createServer(async (req, res) => {
     if (!cancel.signal.aborted) { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(result)); }
     return;
   }
+  // `hc sync now | status | takeover | handback` (M13). Like /attach, nothing that sends an Origin.
+  const mc = req.method === 'POST' && !req.headers.origin && req.url.match(/^\/mirror\/(\w+)$/);
+  if (mc && Object.hasOwn(mirror.commands, mc[1])) {
+    const out = await mirror.commands[mc[1]]().then(r => [200, r], err => [409, { error: String(err.message || err) }]);
+    res.writeHead(out[0], { 'content-type': 'application/json' });
+    return res.end(JSON.stringify(out[1]));
+  }
   res.writeHead(404); res.end();
 }).listen(PORT, '127.0.0.1', () => console.log(`[runner] ${MACHINE} on 127.0.0.1:${PORT} -> ${HUB}`));
 
@@ -158,4 +167,5 @@ server.on('upgrade', (req, socket, head) => {
 });
 
 const launcher = require('./launcher');
-launcher.start({ hub: HUB, token: TOKEN, machine: MACHINE });
+launcher.start({ hub, token: TOKEN, machine: MACHINE });
+mirror.start({ hub: HUB, token: TOKEN, machine: MACHINE, reconnect: launcher.reconnect });
