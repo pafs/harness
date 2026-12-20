@@ -41,7 +41,10 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS schedules (
     id INTEGER PRIMARY KEY, cron TEXT, repo TEXT, item TEXT, machine TEXT, mode TEXT, prompt TEXT,
     last_run INTEGER, last_launch TEXT, last_error TEXT, created INTEGER);
+  CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
 `);
+const kvGet = k => { const r = db.prepare('SELECT v FROM kv WHERE k = ?').get(k); return r ? JSON.parse(r.v) : null; };
+const kvSet = (k, v) => db.prepare('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)').run(k, JSON.stringify(v));
 for (const sql of ['ALTER TABLE queue ADD COLUMN tg_msg INTEGER', 'ALTER TABLE queue ADD COLUMN launch_id TEXT',
   'ALTER TABLE sessions ADD COLUMN launch_id TEXT', 'ALTER TABLE queue ADD COLUMN answers TEXT',
   'ALTER TABLE launches ADD COLUMN lane TEXT', 'ALTER TABLE launches ADD COLUMN grants TEXT',
@@ -220,6 +223,7 @@ function decide(id, status, note, answers) {
   }
   if (l && item.kind === 'contract' && status === 'deny')
     toRunner(l.machine, { t: 'type', id: l.id, text: `Contract not approved${item.note ? ': ' + item.note : ''}. Keep the approved requires/ensures and prove those.` });
+  if (item.kind === 'mirror') mirrorDecided(item).catch(err => tg.notify(`⚠️ Standby copy: ${err.message}`));
   if (l && item.kind === 'grant' && status === 'allow') {
     const { stage, rules } = JSON.parse(item.input);
     const kept = JSON.parse(l.grants || '[]').filter(g => g.stage !== stage);
@@ -415,7 +419,8 @@ function snapshot() {
     ORDER BY created DESC LIMIT 50`).all(now - 86_400_000)
     .map(l => ({ ...l, score: getScore.get(l.id) || null }));
   const schedules = db.prepare('SELECT * FROM schedules ORDER BY id').all();
-  return { machines, sessions, queue, launches, schedules, defaultMachine: machineFor(''), started: STARTED, now };
+  return { machines, sessions, queue, launches, schedules, defaultMachine: machineFor(''), started: STARTED, now,
+    mirror: { epoch: kvGet('epoch'), paused: paused(), copy: kvGet('mirror_report') } };
 }
 
 // --- Launches (M4). Runners hold a WebSocket to the hub; the hub relays PTY output to viewers.
@@ -449,6 +454,7 @@ function machineFor(name) {
 
 // model: passed to Claude as --model. contracts: pinned from the start (the benchmark's fixed contracts).
 function launch({ repo, item, machine, mode, prompt, model, contracts }, scheduleId = null) {
+  if (paused()) throw new Error(`paused: ${paused().primary} is primary since a takeover (epoch ${paused().epoch}); run hc handback there`);
   const target = machineFor(machine);
   if (!target) throw new Error(machine ? `machine "${machine}" is not connected` : 'no machine given and no default (HARNESS_DEFAULT_MACHINE)');
   item = item || `task-${Date.now().toString(36)}`;
@@ -470,6 +476,7 @@ function launch({ repo, item, machine, mode, prompt, model, contracts }, schedul
 }
 
 const stopping = new Set(); // launches I asked to stop: their exit is not a failure
+const pausing = new Set(); // launches stopped because another machine took over (M13): resumed on handback
 function kill(l) {
   if (!l || l.status !== 'running' || !toRunner(l.machine, { t: 'kill', id: l.id })) return false;
   stopping.add(l.id);
@@ -549,13 +556,16 @@ function digest(now = Date.now()) {
   if (q) lines.push(q);
   const ran = db.prepare('SELECT * FROM schedules WHERE last_run > ?').all(since);
   if (ran.length) lines.push(`Schedules: ${ran.map(s => `#${s.id} ${s.item}${s.last_error ? ' ❌' : ' ✅'}`).join(', ')}`);
+  const mr = kvGet('mirror_report'); // the longest gap between copies is 17:00 -> 12:00, 19 h
+  if (mr) lines.push(`${now - mr.at > 20 * 3_600_000 ? '⚠️ a scheduled copy was missed: ' : ''}Standby copy on ${mr.machine}: ${Math.round((now - mr.at) / 3_600_000)} h old · ${mr.repos} repos · ${mr.files} files`);
+  if (paused()) lines.push(`⏸ Paused: ${paused().primary} is primary since a takeover`);
   return lines.join('\n');
 }
 
 // A pending item gets one reminder after HARNESS_REMIND_MIN, so nothing sits unseen behind a missed ping.
 const REMIND_MS = Number(process.env.HARNESS_REMIND_MIN || 15) * 60_000;
 function minute(now = new Date()) {
-  for (const s of db.prepare('SELECT * FROM schedules').all()) {
+  for (const s of paused() ? [] : db.prepare('SELECT * FROM schedules').all()) {
     let due = false;
     try { due = cron(s.cron)(now); } catch {}
     if (due && !(s.last_run && Math.floor(s.last_run / 60_000) === Math.floor(now.getTime() / 60_000))) {
@@ -579,7 +589,7 @@ function minute(now = new Date()) {
 if (process.env.HARNESS_TICK_MS) setInterval(minute, Number(process.env.HARNESS_TICK_MS)).unref(); // tests
 else setTimeout(function tick() { minute(); setTimeout(tick, 60_000 - (Date.now() % 60_000)); }, 60_000 - (Date.now() % 60_000)).unref();
 function finish(id, code, error) {
-  const status = stopping.delete(id) ? 'stopped' : code === 0 ? 'exited' : 'failed';
+  const status = pausing.delete(id) ? 'paused' : stopping.delete(id) ? 'stopped' : code === 0 ? 'exited' : 'failed';
   setLaunch(id, { status, code: code ?? null, error: error || null });
   if (status === 'failed') db.prepare(`UPDATE sessions SET status = 'failed', activity = ? WHERE launch_id = ? AND status != 'done'`)
     .run(error || `exited with code ${code}`, id);
@@ -729,6 +739,121 @@ function onViewer(ws, id, readOnly) {
   });
 }
 
+// --- Standby copy (M13, mirror.js). The standby asks this machine's runner for files and bundles through
+// here, and gets this hub's database and config. While the standby holds a higher epoch, this hub is paused:
+// its launches stop (and resume on handback), new ones and schedules are refused.
+const HUB_MACHINE = process.env.HARNESS_MACHINE || '';
+const paused = () => { const e = kvGet('epoch'); return e && e.primary !== HUB_MACHINE ? e : null; };
+function setEpoch({ epoch, primary }) {
+  const cur = kvGet('epoch') || { epoch: 1, primary: HUB_MACHINE };
+  if (!(Number(epoch) > cur.epoch) || typeof primary !== 'string') return cur;
+  kvSet('epoch', { epoch: Number(epoch), primary });
+  if (primary !== HUB_MACHINE) {
+    for (const l of db.prepare(`SELECT * FROM launches WHERE status = 'running'`).all())
+      if (toRunner(l.machine, { t: 'kill', id: l.id })) pausing.add(l.id);
+    tg.notify(`⏸ ${primary} took over (epoch ${epoch}): agents here are paused until hc handback`);
+  } else {
+    const back = db.prepare(`SELECT * FROM launches WHERE status = 'paused'`).all();
+    for (const l of back) {
+      if (!l.session_id) { setLaunch(l.id, { status: 'stopped', error: 'paused before its session started' }); continue; }
+      setLaunch(l.id, { status: 'starting', error: null });
+      toRunner(l.machine, { t: 'launch', id: l.id, repo: l.repo === 'root' ? '' : l.repo, item: l.item, mode: l.mode, model: l.model, resume: l.session_id });
+    }
+    tg.notify(`▶️ Back on ${primary} (epoch ${epoch})${back.length ? `: ${back.length} paused agent(s) resumed` : ''}`);
+  }
+  changed();
+  return kvGet('epoch');
+}
+// Rows the standby's hub added during the takeover. Launch, session and score ids are UUIDs (kept);
+// queue and event ids are this database's own, so those rows get new ones. ponytail: a cheat_log entry
+// keeps the queue id it had on the standby.
+const MERGE = { launches: 'OR IGNORE', sessions: 'OR IGNORE', scores: 'OR IGNORE', queue: 'new id', events: 'new id' };
+function mergeRows(rows) {
+  const out = {};
+  for (const [table, how] of Object.entries(MERGE)) {
+    const cols = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(c => c.name));
+    out[table] = 0;
+    for (const r of Array.isArray(rows?.[table]) ? rows[table] : []) {
+      const keys = Object.keys(r).filter(k => cols.has(k) && !(how === 'new id' && k === 'id') && k !== 'tg_msg');
+      const res = db.prepare(`INSERT ${how === 'OR IGNORE' ? 'OR IGNORE ' : ''}INTO ${table} (${keys.join(', ')}) VALUES (${keys.map(() => '?').join(', ')})`)
+        .run(...keys.map(k => r[k]));
+      out[table] += res.changes;
+    }
+  }
+  changed();
+  return out;
+}
+const MIRROR_ASK = new Set(['mirror-config', 'mirror-manifest', 'mirror-read', 'mirror-done', 'mirror-bundle', 'mirror-write', 'mirror-delete', 'mirror-fetch']);
+let discovering = false;
+function discover(machine) {
+  const last = db.prepare(`SELECT * FROM queue WHERE kind = 'mirror' AND why = 'standby copy: what to copy' ORDER BY id DESC LIMIT 1`).get();
+  if (last?.status === 'pending') return { status: 'waiting for you', id: last.id };
+  if (discovering) return { status: 'running' };
+  discovering = true;
+  askRunner(machine, { t: 'mirror-discover' }, 900_000).then(p => {
+    const list = [`Repos (code goes as git bundles, plus the files git ignores that the include list names):`, ...p.repos.map(r => '• ' + r), '',
+      'Include:', ...p.include.map(r => '• ' + r), '', 'Exclude: ' + p.exclude.join(', '), ...(p.notes.length ? ['', 'Notes:', ...p.notes.map(n => '• ' + n)] : []), '',
+      `Approve to copy all of it. To copy less, refuse with a note: "repos" (only the repos) or an edited JSON {"repos": [...], "include": [...], "exclude": [...]}.`];
+    tg.queued(getItem.get(insertItem({ machine, kind: 'mirror', summary: list.join('\n').slice(0, 3500), input: { proposal: p },
+      why: 'standby copy: what to copy', cwd: '' })));
+    changed();
+  }, err => tg.notify(`⚠️ Standby copy discovery on ${machine} failed: ${err.message}`)).finally(() => { discovering = false; });
+  return { status: 'started' };
+}
+async function mirrorDecided(item) {
+  const input = JSON.parse(item.input || '{}'), note = (item.note || '').trim();
+  if (item.why === 'standby copy: what to copy') {
+    const p = input.proposal;
+    let config = item.status === 'allow' ? p : null;
+    if (note === 'repos') config = { ...p, include: [] };
+    else if (note.startsWith('{')) config = { ...p, ...JSON.parse(note) };
+    if (config) await askRunner(item.machine, { t: 'mirror-config-write', config });
+  } else if (item.why === 'standby copy: new folders' && ['allow', 'deny'].includes(item.status))
+    await askRunner(item.machine, { t: 'mirror-config-add', folders: input.folders, ignore: item.status !== 'allow' });
+}
+function mirrorReport(r) {
+  kvSet('mirror_report', { machine: String(r.machine), at: Number(r.at) || Date.now(), files: r.files | 0, repos: r.repos | 0, sent: r.sent | 0 });
+  const folders = (Array.isArray(r.newFolders) ? r.newFolders : []).map(String);
+  const asked = db.prepare(`SELECT input FROM queue WHERE kind = 'mirror' AND why = 'standby copy: new folders' AND status = 'pending'`).all()
+    .flatMap(q => JSON.parse(q.input).folders);
+  const fresh = folders.filter(f => !asked.includes(f));
+  if (fresh.length) tg.queued(getItem.get(insertItem({ machine: String(r.from || HUB_MACHINE), kind: 'mirror', input: { folders: fresh },
+    summary: `New folders on ${r.from || HUB_MACHINE}: ${fresh.join(', ')}. Approve to add them to the standby copy, refuse to leave them out.`,
+    why: 'standby copy: new folders', cwd: '' })));
+  changed();
+  return { ok: true };
+}
+async function mirrorHttp(req, res, url) {
+  if (req.method === 'POST' && url === '/api/mirror/ask') {
+    const b = await body(req, 40e6);
+    if (!MIRROR_ASK.has(b.msg?.t)) return json(res, 400, { error: 'not a mirror request' });
+    return json(res, 200, await askRunner(machineFor(b.machine) || b.machine, b.msg, 600_000));
+  }
+  if (req.method === 'GET' && url === '/api/mirror/db') { // a consistent copy; the live database is only read
+    const tmp = path.join(require('node:os').tmpdir(), `harness-copy-${crypto.randomUUID()}.db`);
+    db.exec(`VACUUM INTO '${tmp.replace(/'/g, "''")}'`);
+    res.writeHead(200, { 'content-type': 'application/octet-stream' });
+    const st = fs.createReadStream(tmp);
+    st.on('close', () => fs.rmSync(tmp, { force: true }));
+    return st.pipe(res);
+  }
+  if (req.method === 'GET' && url === '/api/mirror/config')
+    return json(res, 200, { token: TOKEN, tg: { token: process.env.HARNESS_TG_TOKEN || '', chat: process.env.HARNESS_TG_CHAT || '' } });
+  if (req.method === 'POST' && url === '/api/mirror/discover') return json(res, 200, discover(machineFor((await body(req)).machine)));
+  if (req.method === 'POST' && url === '/api/mirror/report') return json(res, 200, mirrorReport(await body(req)));
+  if (req.method === 'POST' && url === '/api/mirror/epoch') return json(res, 200, setEpoch(await body(req)));
+  if (req.method === 'POST' && url === '/api/mirror/merge') return json(res, 200, mergeRows((await body(req, 200e6)).rows));
+  if (req.method === 'POST' && url === '/api/mirror/conflict') {
+    const b = await body(req), files = (b.files || []).map(String);
+    tg.queued(getItem.get(insertItem({ machine: String(b.machine || HUB_MACHINE), kind: 'mirror', why: 'standby copy: handback conflicts', cwd: '',
+      summary: `Changed on both machines during the takeover. The standby's version is in place; this machine's version is in ~/.harness-mirror/conflicts/:\n${files.map(f => '• ' + f).join('\n')}`.slice(0, 3500),
+      input: { files } })));
+    changed();
+    return json(res, 200, { ok: true });
+  }
+  return false;
+}
+
 const tg = require('./telegram').create({
   snapshot, decide, launch, item: id => getItem.get(id), findLaunch, kill, recent, digest,
   addSchedule, removeSchedule, getLaunch: id => getLaunch.get(id),
@@ -842,6 +967,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { id });
     }
     if (req.method === 'POST' && url === '/api/launch') return json(res, 200, launch(await body(req)));
+    if (url.startsWith('/api/mirror/') && await mirrorHttp(req, res, url) !== false) return;
     if (req.method === 'GET' && url === '/api/scores') { // newest first; ?launch=<id> for one
       const one = new URL(req.url, 'http://x').searchParams.get('launch');
       return json(res, 200, one ? db.prepare('SELECT * FROM scores WHERE launch_id = ?').all(one)

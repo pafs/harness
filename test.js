@@ -16,6 +16,7 @@ const env = {
   HARNESS_TG_TOKEN: 'tg', HARNESS_TG_CHAT: '42', HARNESS_TG_API: 'http://127.0.0.1:17802', HARNESS_TG_DONE_MIN: '0',
   CLAUDE_CONFIG_DIR: path.join(dir, 'claude'), HARNESS_LANE_MS: '200', HARNESS_TICK_MS: '200', HARNESS_REMIND_MIN: '0.02', HARNESS_DIGEST_AT: '',
   HARNESS_REPORTS: path.join(dir, 'reports'), HARNESS_VERIFIERS: path.join(dir, 'verifiers.json'), HARNESS_PROVE_WAIT_MIN: REAL_DAFNY ? '1' : '0.03',
+  HARNESS_MIRROR_DIR: path.join(dir, 'pc-mirror'), HARNESS_MIRROR_YOUNG_MS: '0',
 };
 
 // Fake Telegram Bot API: records calls, hands out queued updates to getUpdates.
@@ -86,7 +87,13 @@ function setupLauncherFixtures() {
 const { execFileSync } = require('node:child_process');
 const hook = e => execFileSync(process.execPath, [process.env.FAKE_HOOK], { input: JSON.stringify({ session_id: 'L-sess', cwd: process.cwd(), ...e }) });
 // The judge (claude -p): a verdict as JSON, the way --output-format json wraps it.
-if (process.argv.includes('-p')) { console.log(JSON.stringify({ result: '{"verdict": "pass", "findings": []}', total_cost_usd: 0.01 })); process.exit(0); }
+if (process.argv.includes('-p')) {
+  // The standby copy's discovery (M13) asks for a list; anything else is the judge.
+  const survey = process.argv.some(a => a.startsWith('MIRROR DISCOVERY'));
+  console.log(JSON.stringify(survey ? { result: JSON.stringify({ repos: ['demo', 'nope'], include: ['projects:**'], exclude: [], notes: ['fake survey'] }) }
+    : { result: '{"verdict": "pass", "findings": []}', total_cost_usd: 0.01 }));
+  process.exit(0);
+}
 const benchTask = process.argv.slice(2).some(a => a.startsWith('Bench task'));
 console.log('ARGS ' + JSON.stringify(process.argv.slice(2)) + ' CHILD=' + (process.env.CLAUDE_CODE_CHILD_SESSION || '-'));
 process.stdin.setRawMode(true);
@@ -782,6 +789,108 @@ async function waitUp(url) {
 
   // Hook never fails, even with no runner listening.
   execFileSync(process.execPath, [path.join(__dirname, 'hook.js')], { env: { ...env, HARNESS_RUNNER_PORT: '17999' }, input: '{}' });
+
+  // --- M13: the standby copy. "test-mac" is the primary; a second runner, "standby", keeps a copy of it. ---
+  const macRepos = path.join(dir, 'mac-repos'), macClaude = path.join(dir, 'mac-claude'), macMirror = path.join(dir, 'mac-mirror');
+  const pcDemo = path.join(env.HARNESS_REPOS, 'demo'), macDemo = path.join(macRepos, 'demo'), wiki = path.join(env.HARNESS_REPOS, 'wiki');
+  const memName = p => p.replace(/[^A-Za-z0-9]/g, '-'), today = new Date().toISOString().slice(0, 10);
+  const read = (...p) => fs.readFileSync(path.join(...p), 'utf8');
+  const g = (cwd, ...a) => execFileSync('git', ['-C', cwd, '-c', 'user.email=t@t', '-c', 'user.name=t', ...a]).toString().trim();
+  fs.mkdirSync(path.join(pcDemo, '.claude', 'state'), { recursive: true });
+  fs.writeFileSync(path.join(pcDemo, '.claude', 'state', 'notes.json'), 'pc notes');
+  fs.writeFileSync(path.join(pcDemo, '.env'), 'A=1');
+  fs.mkdirSync(path.join(pcDemo, 'node_modules'));
+  fs.writeFileSync(path.join(pcDemo, 'node_modules', 'x.js'), 'x');
+  fs.mkdirSync(wiki);
+  fs.writeFileSync(path.join(wiki, 'page.md'), 'v1');
+  const pcMem = path.join(env.CLAUDE_CONFIG_DIR, 'projects', memName(pcDemo), 'memory');
+  fs.mkdirSync(pcMem, { recursive: true });
+  fs.writeFileSync(path.join(pcMem, 'm.md'), 'remember this');
+  const wt13 = path.join(env.HARNESS_REPOS, '.harness-wt', 'demo-M13'); // an agent branch with uncommitted work
+  g(pcDemo, 'worktree', 'add', '-q', '-b', 'harness/M13', wt13);
+  fs.writeFileSync(path.join(wt13, 'a.txt'), 'committed');
+  g(wt13, 'add', 'a.txt'); g(wt13, 'commit', '-qm', 'a');
+  fs.writeFileSync(path.join(wt13, 'a.txt'), 'uncommitted');
+  const P = await (await launchReq({ machine: 'test-mac', item: 'P-13', prompt: 'pc work' })).json();
+  await until(async () => (await snap()).launches.find(x => x.id === P.id)?.session_id, 'an agent running on the primary');
+
+  const standbyEnv = { ...env, HARNESS_MACHINE: 'standby', HARNESS_RUNNER_PORT: '17803', HARNESS_REPOS: macRepos, CLAUDE_CONFIG_DIR: macClaude,
+    HARNESS_MIRROR_DIR: macMirror, HARNESS_MIRROR_FROM: 'test-mac', HARNESS_MIRROR_HUB_PORT: '17804', HARNESS_MIRROR_AT: '' };
+  fs.mkdirSync(macRepos);
+  procs.push(spawn(process.execPath, [path.join(__dirname, 'runner.js')], { env: standbyEnv, stdio: process.env.TEST_VERBOSE ? 'inherit' : 'ignore' }));
+  await until(async () => (await snap()).machines.some(x => x.name === 'standby' && x.connected), 'standby runner');
+  const mc = async cmd => { const r = await fetch(`http://127.0.0.1:17803/mirror/${cmd}`, { method: 'POST' }); return { status: r.status, ...await r.json() }; };
+  let mr = await mc('now');
+  assert.match(mr.text, /discovery started/, mr.error);
+  const disc = async () => (await snap()).queue.find(x => x.kind === 'mirror' && x.why === 'standby copy: what to copy' && x.status === 'pending');
+  await until(disc, 'the discovery proposal is a queue item');
+  assert.match((await disc()).summary, /• demo\n/);
+  assert.doesNotMatch((await disc()).summary, /• nope/, 'repos that are not there are dropped');
+  assert.equal(fs.existsSync(path.join(macRepos, 'wiki')), false, 'nothing is copied before I approve');
+  await decide((await disc()).id, 'allow');
+  await until(() => fs.existsSync(path.join(env.HARNESS_MIRROR_DIR, 'mirror.json')), 'approving writes mirror.json');
+
+  mr = await mc('now');
+  assert.match(mr.text, /^copied:/, mr.error || mr.text);
+  assert.equal(read(wiki.replace(env.HARNESS_REPOS, macRepos), 'page.md'), 'v1', 'a folder that is not a repo');
+  assert.equal(read(macDemo, '.env'), 'A=1', 'a file git does not track');
+  assert.equal(read(macDemo, '.claude', 'state', 'notes.json'), 'pc notes');
+  assert.equal(fs.existsSync(path.join(macDemo, 'node_modules')), false, 'an excluded path never arrives');
+  assert.equal(read(macClaude, 'projects', memName(macDemo), 'memory', 'm.md'), 'remember this', 'memory, matched to the project');
+  assert.equal(g(macDemo, 'rev-parse', 'refs/remotes/pc/harness/M13'), g(pcDemo, 'rev-parse', 'harness/M13'), 'the agent branch as pc/harness/M13');
+  assert.equal(g(macDemo, 'show', 'refs/pc/wip/harness/M13:a.txt'), 'uncommitted', 'its uncommitted work as refs/pc/wip/harness/M13');
+  assert.equal(JSON.parse(read(macMirror, 'hub', 'config.json')).token, 'secret');
+  assert.ok(fs.statSync(path.join(macMirror, 'hub', 'harness.db')).size > 0, 'a copy of the hub database');
+
+  fs.writeFileSync(path.join(wiki, 'page.md'), 'v2');
+  fs.writeFileSync(path.join(macDemo, '.env'), 'edited on the standby');
+  mr = await mc('now');
+  assert.equal(mr.sent, 2, `only what changed is sent: ${mr.text}`);
+  assert.equal(read(macRepos, 'wiki', 'page.md'), 'v2');
+  assert.equal(read(macDemo, '.env'), 'A=1');
+  assert.equal(read(macMirror, 'trash', today, 'projects', 'demo', '.env'), 'edited on the standby', 'a replaced file goes to the trash');
+  const guard = execFileSync(process.execPath, ['-e', `console.log(require('./policy').check({ tool_name: 'Edit', cwd: ${JSON.stringify(macDemo)},
+    tool_input: { file_path: ${JSON.stringify(path.join(macDemo, '.env'))} } }))`], { cwd: __dirname, env: standbyEnv }).toString();
+  assert.match(guard, /standby copy: test-mac is primary/, 'a Write to a copied path on the standby is asked');
+
+  // Takeover: the standby gets epoch 2 and a hub of its own; the primary pauses its agents.
+  mr = await mc('takeover');
+  assert.match(mr.text, /standby is primary \(epoch 2\)/, mr.error);
+  const macHub = 'http://127.0.0.1:17804', macSnap = async () => (await fetch(macHub + '/api/snapshot', { headers: auth })).json();
+  assert.ok((await macSnap()).launches.some(x => x.id === P.id), 'the standby hub starts from the copied database');
+  await until(async () => (await snap()).launches.find(x => x.id === P.id)?.status === 'paused', 'the primary pauses its agents');
+  assert.match((await (await launchReq({ machine: 'test-mac', item: 'P-14' })).json()).error, /paused: standby is primary/);
+  await until(async () => (await macSnap()).machines.some(x => x.name === 'standby' && x.connected), 'the standby runner moves to its own hub');
+  const macLaunch = b => fetch(macHub + '/api/launch', { method: 'POST', headers: auth, body: JSON.stringify(b) }).then(r => r.json());
+  const ML = await macLaunch({ machine: 'standby', item: 'MAC-1', prompt: 'mac work' });
+  await until(async () => (await macSnap()).launches.find(x => x.id === ML.id)?.status === 'running', 'a launch on the standby hub');
+  await fetch(`${macHub}/api/launch/${ML.id}/kill`, { method: 'POST', headers: auth });
+  await until(async () => (await macSnap()).launches.find(x => x.id === ML.id)?.status === 'stopped', 'stopped');
+  fs.writeFileSync(path.join(macDemo, '.env'), 'B=2'); // only the standby
+  fs.writeFileSync(path.join(wiki, 'page.md'), 'v3 on the primary'); // only the primary, just before it went down
+  fs.writeFileSync(path.join(macDemo, '.claude', 'state', 'notes.json'), 'standby notes'); // both
+  fs.writeFileSync(path.join(pcDemo, '.claude', 'state', 'notes.json'), 'primary notes');
+  const macSha = g(macDemo, 'commit-tree', 'refs/remotes/pc/harness/M13^{tree}', '-p', 'refs/remotes/pc/harness/M13', '-m', 'mac work');
+  g(macDemo, 'update-ref', 'refs/heads/mac-work', macSha);
+
+  mr = await mc('handback');
+  assert.equal(mr.status, 200, mr.error);
+  assert.equal(read(pcDemo, '.env'), 'B=2', 'changed only on the standby: its version');
+  assert.equal(read(wiki, 'page.md'), 'v3 on the primary', 'changed only on the primary: kept');
+  assert.equal(read(pcDemo, '.claude', 'state', 'notes.json'), 'standby notes', 'changed on both: the standby version...');
+  assert.equal(read(env.HARNESS_MIRROR_DIR, 'conflicts', today, 'projects', 'demo', '.claude', 'state', 'notes.json'), 'primary notes', '...and the primary one in conflicts/');
+  assert.ok((await snap()).queue.some(x => x.why === 'standby copy: handback conflicts' && x.status === 'pending' && x.summary.includes('notes.json')), 'a queue item for the conflict');
+  assert.ok((await snap()).launches.some(x => x.id === ML.id), 'the standby hub launch is in the primary database');
+  assert.equal(g(pcDemo, 'rev-parse', 'refs/remotes/mac/mac-work'), macSha, 'standby branches as mac/<branch>');
+  const pv = new WebSocket(`ws://127.0.0.1:17800/term?id=${P.id}&token=secret`);
+  let pvOut = '';
+  pv.onmessage = ev => { pvOut += ev.data; };
+  await until(() => pvOut.includes('ARGS ["--resume","L-sess"]'), 'the paused agent resumes with claude --resume');
+  pv.close();
+  assert.equal((await snap()).launches.find(x => x.id === P.id).status, 'running');
+  assert.equal(await fetch(macHub + '/api/snapshot').then(() => 'up', () => 'down'), 'down', 'the standby hub stops');
+  assert.match((await mc('status')).text, /standby of test-mac \(epoch 3\)/);
+  await api(`/api/launch/${P.id}/kill`, 'POST');
 
   // --- M10: the benchmark. Two runs on tiny task sets with the fake claude and dafny; the second breaks one task. ---
   // (Its fixtures plant markers only the fake dafny reads, so REAL_DAFNY skips it.)

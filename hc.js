@@ -2,6 +2,7 @@
 // `hc [claude args]`: Claude Code in this terminal, through the local runner's PTY, so the Harness
 // app mirrors it (type in either). Without a runner it just runs plain `claude`.
 // `hc new|attach|ls`: agents on any machine, through the hub (HARNESS_HUB or ~/.harness-hub).
+// `hc sync now|status|takeover|handback`: the standby copy (M13), through the local runner.
 const WebSocket = require('ws');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -14,7 +15,9 @@ const size = () => ({ cols: stdout.columns || 120, rows: stdout.rows || 32 });
 const DETACH = '\x1d'; // ctrl+]
 
 const home = f => { try { return fs.readFileSync(path.join(os.homedir(), f), 'utf8').trim(); } catch { return ''; } };
-const HUB = (process.env.HARNESS_HUB || home('.harness-hub') || 'http://127.0.0.1:7800').replace(/\/$/, '');
+// After a takeover (M13) this machine runs its own hub; its address is in the standby state.
+const mirrorHub = () => { try { const s = JSON.parse(fs.readFileSync(path.join(process.env.HARNESS_MIRROR_DIR || path.join(os.homedir(), '.harness-mirror'), 'state.json'), 'utf8')); return s.primary === s.self && s.hub; } catch { return ''; } };
+const HUB = (mirrorHub() || process.env.HARNESS_HUB || home('.harness-hub') || 'http://127.0.0.1:7800').replace(/\/$/, '');
 const TOKEN = process.env.HARNESS_TOKEN || home('.harness-token');
 const die = msg => { console.error(`hc: ${msg}`); process.exit(1); };
 async function api(url, body) {
@@ -67,7 +70,26 @@ function find(launches, words) {
 }
 
 const ago = t => { const m = Math.round((Date.now() - t) / 60000); return m < 60 ? `${m}m` : m < 2880 ? `${Math.round(m / 60)}h` : `${Math.round(m / 1440)}d`; };
+// node:http, not fetch: a first copy can take longer than fetch waits for an answer.
+function mirror(cmd) {
+  const req = require('node:http').request(`http://127.0.0.1:${PORT}/mirror/${cmd}`, { method: 'POST' }, res => {
+    let s = '';
+    res.on('data', c => { s += c; });
+    res.on('end', () => {
+      let j = {};
+      try { j = JSON.parse(s); } catch {}
+      if (res.statusCode !== 200) die(j.error || `runner answered ${res.statusCode}`);
+      console.log(j.text);
+    });
+  });
+  req.on('error', () => die(`no runner on port ${PORT}`));
+  req.end();
+}
 const commands = {
+  sync: ([what]) => (what === 'now' ? mirror('now') : die('usage: hc sync now')),
+  status: () => mirror('status'),
+  takeover: () => mirror('takeover'),
+  handback: () => mirror('handback'),
   async ls() {
     const { launches, machines } = await api('/api/snapshot');
     const on = new Set(machines.filter(m => m.connected).map(m => m.name));
