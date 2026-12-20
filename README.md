@@ -251,6 +251,19 @@ The first run copies nothing: a read-only Claude on the PC surveys the disk, and
 
 If the PC is unreachable for 10 minutes the Mac shows a notification. `hc takeover` then starts a hub on the Mac from the copy (Telegram is polled only from then on) and moves the Mac runner to it; when the PC comes back, it sees the higher epoch, pauses its agents and refuses new launches. `hc handback`, once the PC is reachable, sends back what changed on the Mac: a file changed only on the Mac is copied, one changed only on the PC is kept, and one changed on both gets the Mac's version, with the PC's version in `~/.harness-mirror/conflicts/` and a queue item. The Mac's branches arrive as `mac/<branch>`, the rows the Mac hub added (launches, queue items, scores, events) are appended to the PC's database, and the PC resumes its paused agents with `claude --resume`. `hc status` shows how old the copy is, and the digest warns when a scheduled copy was missed.
 
+**Scripts drive terminals (M14):** plain shell or Node scripts can run and steer terminals on any machine, with no screen scraping:
+
+| Command | What it does |
+|---|---|
+| `hc run [--on A6] [--label tests] [--cwd DIR] -- make test` | Runs any program in a new terminal (no shell: use `sh -c '…'`, or `cmd /c …` on Windows, for builtins and pipes) and prints its id |
+| `hc wait <id\|label> [--for 10m]` | Exits with the program's exit code, or 1 on timeout |
+| `hc capture <id\|label> [--trim]` | Prints its output (the last 256 KB); `--trim` drops the escape codes |
+| `hc send [--submit] <id\|label> 'text'` | Types text; `--submit` presses Enter after it |
+| `hc key <id\|label> ctrl+c` | Presses keys: `ctrl+<key>`, `enter`, `esc`, `tab`, arrows, `backspace` |
+| `hc events [--json]` | One line per status change, `done` lines with the exit code |
+
+A label is unique among running commands, so `hc wait tests` works. Commands show on the board like agents but get no score and no Telegram ping.
+
 **Updating the PC:** after the first install, run `npm run deploy:win -- http://<pc tailscale ip>:7800` on the Mac (or set `HARNESS_HUB`). It sends Harness's code files to the hub, which writes them, runs `npm install` when `package-lock.json` changed, and restarts the hub and runner (about 10 s). It never touches `harness.db` or the token files. Running agents keep running: their terminals live in `ptyhost.js`, which the restart leaves alone, and the new runner picks them up with their scrollback. (A PC whose runner predates ptyhost refuses while agents run; add `--force` to restart anyway.) A deploy doesn't reload `ptyhost.js` itself, and while it runs Windows keeps `node-pty` loaded, so an update that changes `node-pty` needs a reboot. `deploy.js` waits until the hub reports a new start time and says how long the restart took.
 
 **Which folder a deploy updates:** the files land in the folder that the running `hub.js` lives in, and that copy restarts (`deploy.js` prints `restarted after N s` once the hub is back). If the PC has more than one Harness folder, check that the logon entry (`harness.cmd` in the Startup folder) starts the same one, or a reboot brings the old version back. A restart made by the hub keeps the hub's old environment, so after installing Dafny or a `setx`, restart once more from a new PowerShell window. Its output goes to `restart.log` in the Harness folder.

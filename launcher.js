@@ -244,9 +244,10 @@ function start({ hub, token, machine }) {
   });
 
   // resume: a session id to carry on (`claude --resume`) in the launch's folder, after a pause or a reboot.
-  async function launch({ id, repo, item, mode, prompt, model, resume, cols = 120, rows = 32 }) {
+  async function launch({ id, repo, item, mode, prompt, model, resume, command, cwd: dir, cols = 120, rows = 32 }) {
     try {
       if (!ITEM_RE.test(item || '')) throw new Error('item must be letters, digits, . _ -');
+      if (command) return runCommand({ id, item, command, dir, cols, rows });
       // No repo: a plain session in the first repos folder (C:\\projects, ~/projects), no worktree or branch.
       const { cwd, branch } = repo ? await worktree(resolveRepo(repo), item) : { cwd: ROOTS[0], branch: null };
       const args = [];
@@ -275,6 +276,20 @@ function start({ hub, token, machine }) {
     } catch (err) {
       send({ t: 'launch_failed', id, error: String(err.message || err) });
     }
+  }
+
+  // `hc run` (M14): any program in a terminal, in a folder under HARNESS_REPOS. ponytail: no shell, so
+  // a builtin or a pipeline needs `sh -c '...'` (or `cmd /c ...` on Windows).
+  function runCommand({ id, item, command, dir, cols, rows }) {
+    const cwd = dir ? path.resolve(ROOTS[0], dir) : ROOTS[0];
+    if (!ROOTS.some(r => inside(cwd, r)) || !fs.existsSync(cwd)) throw new Error(`cwd ${cwd} is not a folder under ${ROOTS.join(', ')}`);
+    const env = { ...process.env, HARNESS_LAUNCH_ID: id };
+    for (const k of STRIP_ENV) delete env[k];
+    const p = spawnPty(id, command[0], command.slice(1), { name: 'xterm-256color', cols, rows, cwd, env }, { kind: 'command', cwd, item });
+    ptys.set(id, p);
+    p.onData(data => out(id, data));
+    p.onExit(({ exitCode }) => { ended(id); send({ t: 'exit', id, code: exitCode }); });
+    send({ t: 'launched', id, cwd, branch: null });
   }
 
   // `hc`: Claude Code started from my own terminal, in its folder, through a PTY here, so the app

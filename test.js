@@ -796,6 +796,38 @@ async function waitUp(url) {
   rv.close();
   await api(`/api/launch/${R12.id}/kill`, 'POST');
 
+  // --- M14: scripts drive terminals: hc run / wait / capture / send / key / events ---
+  const hcRun = (...a) => new Promise(resolve => {
+    const p = hcHub(...a);
+    let out = '', err = '';
+    p.stdout.on('data', d => { out += d; });
+    p.stderr.on('data', d => { err += d; });
+    p.on('exit', code => resolve({ code, out, err }));
+  });
+  const evs = hcHub('events', '--json');
+  let evOut = '';
+  evs.stdout.on('data', d => { evOut += d; });
+  await sleep(300);
+  let h = await hcRun('run', '--label', 'three', '--', 'sh', '-c', 'echo hello-from-run; exit 3');
+  assert.match(h.out, /three\s+on test-mac/, h.err);
+  h = await hcRun('wait', 'three', '--for', '20s');
+  assert.equal(h.code, 3, "hc wait exits with the command's exit code");
+  assert.match((await hcRun('capture', 'three', '--trim')).out, /hello-from-run/, 'hc capture prints what the command printed');
+  await until(() => evOut.split('\n').some(l => l.includes('"type":"done"') && l.includes('"item":"three"') && l.includes('"code":3')), 'hc events --json prints a done line');
+  evs.kill();
+  await hcRun('run', '--label', 'slow', '--', 'sleep', '30');
+  assert.match((await hcRun('run', '--label', 'slow', '--', 'true')).err, /already running/, 'labels are unique among running commands');
+  assert.equal((await hcRun('wait', 'slow', '--for', '1s')).code, 1, 'hc wait times out with 1');
+  const t14 = Date.now();
+  await hcRun('key', 'slow', 'ctrl+c');
+  await hcRun('wait', 'slow', '--for', '20s');
+  assert.ok(Date.now() - t14 < 10_000, 'hc key ctrl+c stops it');
+  const S = await (await launchReq({ machine: 'test-mac', item: 'S-14', prompt: 'x' })).json();
+  await until(async () => (await snap()).launches.find(x => x.id === S.id)?.session_id, 'S-14 running');
+  await hcRun('send', '--submit', 'S-14', 'hello agent');
+  await until(async () => /GOT "hello agent"[\s\S]*GOT "\\r"/.test((await hcRun('capture', 'S-14')).out), 'hc send --submit reaches the agent, then Enter');
+  await api(`/api/launch/${S.id}/kill`, 'POST');
+
   const m = (await snap()).machines.find(x => x.name === 'test-mac');
   assert.ok(m && m.online, 'machine online');
 
