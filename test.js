@@ -90,6 +90,7 @@ if (process.argv.includes('-p')) { console.log(JSON.stringify({ result: '{"verdi
 const benchTask = process.argv.slice(2).some(a => a.startsWith('Bench task'));
 console.log('ARGS ' + JSON.stringify(process.argv.slice(2)) + ' CHILD=' + (process.env.CLAUDE_CODE_CHILD_SESSION || '-'));
 process.stdin.setRawMode(true);
+process.stdout.on('resize', () => console.log('SIZE ' + process.stdout.columns + 'x' + process.stdout.rows));
 // Like the real one: ask whether to trust the folder, with "No, exit" selected; wait for Down + Enter.
 console.log('Is this a project you trust?\\n> No, exit\\n  Yes, I trust this folder');
 let keys = '';
@@ -724,6 +725,44 @@ async function waitUp(url) {
   hc.stdin.write('q');
   assert.equal(await new Promise(r => hc.on('exit', r)), 3, 'hc exits with Claude\'s code');
   hv.close();
+
+  // --- M11: hc new/attach/ls through the hub; the terminal takes the size of whoever typed last ---
+  const hcHub = (...a) => spawn(process.execPath, [path.join(__dirname, 'hc.js'), ...a], { env: { ...env, HOME: dir } });
+  const ls = hcHub('ls');
+  let lsOut = '';
+  ls.stdout.on('data', d => { lsOut += d; });
+  await new Promise(r => ls.on('exit', r));
+  assert.match(lsOut, new RegExp(`${H.id.slice(0, 8)}\\s+failed\\s+test-mac`), 'hc ls lists launches with status and machine');
+  const at = hcHub('new', '--on', 'test', '--', 'go'); // no repo: a root session
+  let atOut = '';
+  at.stdout.on('data', d => { atOut += d; });
+  await until(() => atOut.includes('ARGS ["go"]'), 'hc new starts the agent and attaches');
+  const A = (await snap()).launches.find(x => x.prompt === 'go' && x.status === 'running');
+  at.stdin.write('\x1b[B\r');
+  await until(() => atOut.includes('READY'), 'typed text reaches the agent');
+  const other = new WebSocket(`ws://127.0.0.1:17800/term?id=${A.id}&token=secret`);
+  let otherOut = '';
+  other.onmessage = ev => { otherOut += ev.data; };
+  await until(() => other.readyState === 1, 'second viewer');
+  other.send(JSON.stringify({ t: 'resize', cols: 70, rows: 20 }));
+  await sleep(300);
+  assert.ok(!atOut.includes('SIZE 70x20'), 'a viewer that only watches does not resize the terminal');
+  other.send(JSON.stringify({ t: 'input', data: 'x' }));
+  await until(() => atOut.includes('SIZE 70x20') && atOut.includes('GOT "x"'), 'the typing viewer sets the size');
+  at.stdin.write('y');
+  await until(() => atOut.includes('SIZE 120x32') && otherOut.includes('GOT "y"'), 'the size follows the viewer that typed last');
+  at.stdin.write('\x1d');
+  assert.equal(await new Promise(r => at.on('exit', r)), 0, 'ctrl+] detaches');
+  await sleep(200);
+  assert.equal((await snap()).launches.find(x => x.id === A.id).status, 'running', 'the agent keeps running after a detach');
+  const again = hcHub('attach', A.id.slice(0, 8));
+  let againOut = '';
+  again.stdout.on('data', d => { againOut += d; });
+  await until(() => againOut.includes('READY'), 'hc attach by id prefix replays the screen');
+  again.stdin.write('\x1d');
+  await new Promise(r => again.on('exit', r));
+  other.close();
+  await api(`/api/launch/${A.id}/kill`, 'POST');
 
   const m = (await snap()).machines.find(x => x.name === 'test-mac');
   assert.ok(m && m.online, 'machine online');

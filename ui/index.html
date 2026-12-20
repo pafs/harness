@@ -4,6 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Harness</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
 <link rel="stylesheet" href="/vendor/xterm.css">
 <script src="/vendor/xterm.js"></script>
 <script src="/vendor/addon-fit.js"></script>
@@ -58,6 +61,9 @@
   #term { display: none; position: fixed; inset: 0; z-index: 10; background: var(--bg); flex-direction: column; }
   #term .bar { display: flex; gap: 12px; align-items: center; padding: 8px 16px; border-bottom: 1px solid var(--line); background: var(--panel); }
   #termBox { flex: 1; min-height: 0; padding: 4px 8px; }
+  #keys { display: none; gap: 6px; padding: 6px 8px; border-top: 1px solid var(--line); background: var(--panel); overflow-x: auto; }
+  #keys button { flex: 1 0 auto; font-family: ui-monospace, Menlo, monospace; }
+  #keys button.on { border-color: var(--running); color: var(--running); }
   .lane { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
   .st { font-size: 11px; padding: 1px 7px; border-radius: 3px; border: 1px solid var(--line); color: var(--dim); }
   .st.ok { color: var(--done); border-color: #2f6b40; }
@@ -163,6 +169,7 @@
     .msg { max-height: 160px; }
     .card { padding: 12px; }
     .st { font-size: 13px; padding: 3px 8px; }
+    #keys { display: flex; }
   }
 </style>
 </head>
@@ -190,7 +197,7 @@
     <div class="actions"><button class="allow">Launch</button><button type="button" id="launchCancel">Cancel</button></div>
   </form>
 </dialog>
-<div id="term"><div class="bar"><strong id="termTitle"></strong><span class="meta" id="termMode"></span><button class="right" id="termClose" title="The agent keeps running">Hide terminal</button></div><div id="termBox"></div></div>
+<div id="term"><div class="bar"><strong id="termTitle"></strong><span class="meta" id="termMode"></span><button class="right" id="termClose" title="The agent keeps running">Hide terminal</button></div><div id="termBox"></div><div id="keys"></div></div>
 <div id="tl"><div class="bar"><strong id="tlTitle"></strong><span class="meta" id="tlMeta"></span>
   <span class="legend right"><span><i style="background:#2f6fd0"></i>Claude working</span><span><i style="background:var(--needs)"></i>waiting on you</span><span><i style="background:#7a5bc7"></i>sub-agent</span><span><i style="width:0;border-left:2px dashed var(--done);border-radius:0"></i>approved / PR</span><span><i style="background:repeating-linear-gradient(135deg, var(--bg) 0 3px, #2a313c 3px 5px)"></i>idle (folded)</span></span>
   <label class="meta"><input type="checkbox" id="tlGaps" checked> fold idle gaps</label>
@@ -576,35 +583,50 @@
   };
 
   // --- Terminal ---
-  // Phones watch only: no typing, and no resizing the agent's terminal to a phone screen.
-  const readOnly = matchMedia('(pointer: coarse)').matches;
-  let closeTerm = null;
+  // The hub sizes the agent's terminal to the viewer that typed last, so watching doesn't shrink it.
+  // Phones get a key bar for what a soft keyboard lacks; Ctrl applies to the next key typed.
+  let closeTerm = null, termSend = null, ctrl = false;
+  const KEYS = { Esc: '\x1b', Tab: '\t', Ctrl: null, '↑': '\x1b[A', '↓': '\x1b[B', '←': '\x1b[D', '→': '\x1b[C', Enter: '\r' };
+  const keyBar = document.getElementById('keys');
+  for (const k in KEYS) keyBar.append(Object.assign(document.createElement('button'), { textContent: k }));
+  const setCtrl = on => { ctrl = on; keyBar.children[2].classList.toggle('on', on); };
+  keyBar.onpointerdown = ev => { // pointerdown + preventDefault keeps the soft keyboard open
+    const b = ev.target.closest('button');
+    if (!b) return;
+    ev.preventDefault();
+    if (b.textContent === 'Ctrl') setCtrl(!ctrl);
+    else termSend?.(KEYS[b.textContent]);
+  };
   function attach(id, title) {
     closeTerm?.();
     const box = document.getElementById('term');
     box.style.display = 'flex';
     document.body.classList.add('overlay');
     document.getElementById('termTitle').textContent = title;
-    document.getElementById('termMode').textContent = readOnly ? 'read-only' : 'live: typing goes to the agent';
-    const term = new Terminal({ fontSize: 12, cursorBlink: true, disableStdin: readOnly, scrollback: 5000,
+    document.getElementById('termMode').textContent = 'live: typing goes to the agent';
+    const term = new Terminal({ fontSize: 12, cursorBlink: true, scrollback: 5000,
       fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', theme: { background: '#0e1014' } });
     const fit = new FitAddon.FitAddon();
     term.loadAddon(fit);
     term.open(document.getElementById('termBox'));
     fit.fit();
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    const ws = new WebSocket(`${proto}://${location.host}/term?id=${encodeURIComponent(id)}&token=${encodeURIComponent(token)}${readOnly ? '&ro=1' : ''}`);
-    const sendSize = () => !readOnly && ws.readyState === 1 && ws.send(JSON.stringify({ t: 'resize', cols: term.cols, rows: term.rows }));
+    const ws = new WebSocket(`${proto}://${location.host}/term?id=${encodeURIComponent(id)}&token=${encodeURIComponent(token)}`);
+    const sendSize = () => ws.readyState === 1 && ws.send(JSON.stringify({ t: 'resize', cols: term.cols, rows: term.rows }));
     ws.onopen = sendSize; // a resize also makes Claude redraw its screen
     ws.onmessage = ev => term.write(ev.data);
     ws.onclose = ev => term.write(`\r\n\x1b[2m[disconnected${ev.reason ? ': ' + ev.reason : ''}]\x1b[0m\r\n`);
-    if (!readOnly) term.onData(data => ws.readyState === 1 && ws.send(JSON.stringify({ t: 'input', data })));
+    termSend = data => ws.readyState === 1 && ws.send(JSON.stringify({ t: 'input', data }));
+    term.onData(data => {
+      if (ctrl && data.length === 1) { data = String.fromCharCode(data.toUpperCase().charCodeAt(0) & 0x1f); setCtrl(false); }
+      termSend(data);
+    });
     const onResize = () => { fit.fit(); sendSize(); };
     addEventListener('resize', onResize);
     term.focus();
     closeTerm = () => {
       ws.onclose = null; ws.close(); term.dispose(); removeEventListener('resize', onResize);
-      box.style.display = 'none'; closeTerm = null;
+      box.style.display = 'none'; closeTerm = termSend = null; setCtrl(false);
       document.body.classList.remove('overlay');
     };
   }
