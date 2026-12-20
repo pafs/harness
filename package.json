@@ -16,7 +16,7 @@
     "test": "node test.js",
     "bench": "node bench.js",
     "postinstall": "node -e \"for (const a of ['darwin-arm64','darwin-x64']) try { require('fs').chmodSync('node_modules/node-pty/prebuilds/'+a+'/spawn-helper', 0o755) } catch {}\"",
-    "pack:win": "rm -f dist/harness-windows.zip && mkdir -p dist && zip -qr dist/harness-windows.zip *.js package.json package-lock.json policy.json verifiers.json setup-windows.ps1 start-harness.ps1 'Install Harness.cmd' README.md SPEC.md ui app",
+    "pack:win": "rm -f dist/harness-windows.zip && mkdir -p dist && zip -qr dist/harness-windows.zip *.js package.json package-lock.json policy.json verifiers.json skills examples setup-windows.ps1 start-harness.ps1 'Install Harness.cmd' README.md SPEC.md ui app",
     "deploy:win": "node deploy.js"
   },
   "devDependencies": {

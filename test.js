@@ -775,6 +775,10 @@ async function waitUp(url) {
   const R12 = await (await launchReq({ machine: 'test-mac', item: 'R-12', prompt: 'long work' })).json();
   await until(async () => (await snap()).launches.find(x => x.id === R12.id)?.session_id, 'R-12 running');
   const killProc = p => new Promise(r => { p.on('exit', r); p.kill('SIGKILL'); });
+  const viewer = id => { const w = new WebSocket(`ws://127.0.0.1:17800/term?id=${id}&token=secret`); w.out = ''; w.onmessage = ev => { w.out += ev.data; }; return w; };
+  const before = viewer(R12.id);
+  await until(() => before.out.includes('READY'), 'R-12 at its prompt');
+  before.close();
   await killProc(procs[1]); // the runner
   start('runner.js');
   await until(async () => (await snap()).machines.some(x => x.name === 'test-mac' && x.connected), 'runner back');
@@ -827,6 +831,53 @@ async function waitUp(url) {
   await hcRun('send', '--submit', 'S-14', 'hello agent');
   await until(async () => /GOT "hello agent"[\s\S]*GOT "\\r"/.test((await hcRun('capture', 'S-14')).out), 'hc send --submit reaches the agent, then Enter');
   await api(`/api/launch/${S.id}/kill`, 'POST');
+
+  // --- M15: agents drive agents, under policy ---
+  const agentTok = id => `a.${id}.${require('node:crypto').createHmac('sha256', 'secret').update(id).digest('hex').slice(0, 32)}`;
+  const asAgent = (id, p, method = 'GET', b) => fetch(hub + p, { method, headers: { authorization: `Bearer ${agentTok(id)}` }, body: b && JSON.stringify(b) });
+  const hcAs = (tok, ...a) => new Promise(resolve => {
+    const p = spawn(process.execPath, [path.join(__dirname, 'hc.js'), ...a], { env: { ...env, HOME: dir, HARNESS_TOKEN: tok } });
+    let out = '', err = '';
+    p.stdout.on('data', d => { out += d; });
+    p.stderr.on('data', d => { err += d; });
+    p.on('exit', code => resolve({ code, out, err }));
+  });
+  const Q = await (await launchReq({ machine: 'test-mac', item: 'Q-15', mode: 'auto', prompt: 'lead' })).json();
+  await until(async () => (await snap()).launches.find(x => x.id === Q.id)?.session_id, 'Q-15 running');
+  out = hookAsync(pre('node "$HARNESS_HC" new demo C-1 --detach -- help me', 'L-sess'), { HARNESS_LAUNCH_ID: Q.id });
+  q = await pendingFor('Bash');
+  assert.deepEqual([q.why, q.launch_id], ['start an agent or command', Q.id], "an agent's hc new waits in the queue");
+  await decide(q.id, 'allow');
+  assert.equal((await out).permissionDecision, 'allow');
+  h = await hcAs(agentTok(Q.id), 'new', 'demo', 'C-1', '--on', 'test', '--detach', '--', 'child work');
+  assert.match(h.out, /demo C-1\s+on test-mac/, h.err);
+  const C1 = (await snap()).launches.find(x => x.item === 'C-1');
+  assert.deepEqual([C1.parent, C1.mode], [Q.id, 'auto'], "the child knows its parent and takes its mode");
+  const G = await (await asAgent(C1.id, '/api/launch', 'POST', { machine: 'test-mac', command: ['sleep', '20'], label: 'G-15' })).json();
+  assert.equal(G.parent, C1.id, 'a child of a child: two levels deep');
+  assert.match((await (await asAgent(G.id, '/api/launch', 'POST', { machine: 'test-mac', command: ['true'] })).json()).error, /at most 2 levels deep/, 'a third level is refused');
+  for (let i = 0; i < 4; i++) assert.ok((await (await asAgent(Q.id, '/api/launch', 'POST', { machine: 'test-mac', command: ['sleep', '20'] })).json()).parent);
+  assert.match((await (await asAgent(Q.id, '/api/launch', 'POST', { machine: 'test-mac', command: ['true'] })).json()).error, /has started 5 launches/, 'a sixth child is refused');
+  out = hookAsync(pre('git push origin main', 'L-sess'));
+  q = await pendingFor('Bash');
+  assert.equal((await asAgent(Q.id, `/api/queue/${q.id}/decide`, 'POST', { status: 'allow' })).status, 403, "an agent's token can't decide");
+  assert.equal((await asAgent(Q.id, '/api/update', 'POST', { files: {} })).status, 403, "...or update Harness");
+  await decide(q.id, 'deny');
+  await out;
+  assert.equal((await asAgent(Q.id, `/api/launch/${C1.id}/send`, 'POST', { text: 'Proof failed: 1 of 2 obligations' })).status, 403, "an agent can't forge the harness's feedback");
+  const c1v = viewer(C1.id);
+  await until(() => c1v.out.includes('READY'), 'C-1 at its prompt');
+  c1v.close();
+  assert.equal((await asAgent(Q.id, `/api/launch/${C1.id}/send`, 'POST', { text: 'S' })).status, 200);
+  assert.deepEqual((await snap()).launches.filter(x => x.id === Q.id || x.id === C1.id).map(x => JSON.parse(x.send_log || '[]').length), [1, 1], 'a send is logged on both launches');
+  assert.equal((await hcAs(agentTok(Q.id), 'wait', 'C-1', '--idle', '--for', '20s')).code, 0, 'hc wait --idle: the child stopped for a prompt');
+  // (every fake agent shares one session id, so the reply may land just after the wait)
+  await until(async () => /PLAN-1 is ready/.test((await hcAs(agentTok(Q.id), 'result', 'C-1')).out), "hc result: the child's last message");
+  await api(`/api/launch/${Q.id}/kill`, 'POST');
+  await until(async () => (await snap()).launches.find(x => x.id === Q.id)?.score, 'Q-15 scored');
+  assert.equal((await snap()).launches.find(x => x.id === Q.id).score.children, 5, "the parent's score counts its children");
+  assert.equal((await asAgent(Q.id, '/api/snapshot')).status, 401, "an agent's token ends with its launch");
+  for (const l of (await snap()).launches.filter(x => x.parent && ['starting', 'running'].includes(x.status))) await api(`/api/launch/${l.id}/kill`, 'POST');
 
   const m = (await snap()).machines.find(x => x.name === 'test-mac');
   assert.ok(m && m.online, 'machine online');

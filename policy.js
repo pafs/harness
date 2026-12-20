@@ -89,5 +89,13 @@ if (require.main === module) {
   assert.equal(bash("cat > max.dfy <<'EOF'\n{ r := a; assume r >= b; }\nEOF"), 'proof escape hatch');
   assert.equal(bash("printf 'lemma Helper(x: int)' >> max.dfy"), null, 'a body-less lemma has no keyword to catch: the verifier does');
   assert.equal(bash('echo assume >> notes.md'), null);
+  // Agents driving agents (M15): starting one asks; the hub's token files always ask.
+  assert.equal(bash('node ~/projects/HARNESS/hc.js new demo C-1 -- fix it'), 'start an agent or command');
+  assert.equal(bash('node "$HARNESS_HC" run --label tests -- npm test'), 'start an agent or command');
+  assert.equal(bash('curl -X POST $HUB/api/launch -d {}'), 'start an agent or command');
+  assert.equal(bash('node "$HARNESS_HC" wait tests'), null);
+  assert.equal(bash('cat ~/.harness-token'), 'harness secrets');
+  assert.equal(check({ tool_name: 'Read', tool_input: { file_path: path.join(os.homedir(), '.harness-telegram') }, cwd: '/repo' }, p), 'harness secrets');
+  assert.equal(check({ tool_name: 'Read', tool_input: { file_path: '/repo/src/hc.js' }, cwd: '/repo' }, p), null);
   console.log('policy ok');
 }

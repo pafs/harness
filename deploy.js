@@ -18,6 +18,8 @@ const files = {};
 for (const f of top) files[f] = fs.readFileSync(path.join(__dirname, f)).toString('base64');
 for (const dir of ['ui', 'app']) for (const f of fs.readdirSync(path.join(__dirname, dir)))
   files[`${dir}/${f}`] = fs.readFileSync(path.join(__dirname, dir, f)).toString('base64');
+for (const f of ['skills/harness-hc/SKILL.md', ...fs.readdirSync(path.join(__dirname, 'examples')).map(f => `examples/${f}`)])
+  files[f] = fs.readFileSync(path.join(__dirname, f)).toString('base64');
 
 const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
 const started = () => fetch(hub + '/api/snapshot', { headers, signal: AbortSignal.timeout(3000) })

@@ -201,8 +201,7 @@ function judge({ cwd, task, model }) {
   const dir = path.resolve(String(cwd || ''));
   if (!ROOTS.some(r => inside(dir, r)) || !fs.existsSync(dir)) throw new Error('judge: folder outside HARNESS_REPOS');
   const env = { ...process.env, HARNESS_RUNNER_PORT: '9' };
-  for (const k of STRIP_ENV) delete env[k];
-  delete env.HARNESS_LAUNCH_ID;
+  for (const k of [...STRIP_ENV, 'HARNESS_LAUNCH_ID', 'HARNESS_TOKEN']) delete env[k];
   const args = ['-p', JUDGE + String(task || '(no task text; use TASK.md or the spec)').slice(0, 8000), '--output-format', 'json',
     '--allowedTools', 'Read,Grep,Glob', '--disallowedTools', 'Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch'];
   if (model) args.push('--model', String(model));
@@ -222,6 +221,14 @@ const api = { reportLanes() {}, verify() { return false; } }; // filled in by st
 // hub: a function, since a takeover (M13) moves the runner to this machine's own hub.
 function start({ hub, token, machine }) {
   let ws = null, backoff = 1000;
+  // What a launched agent gets (M15): its own hub token (a.<id>.<HMAC>; the hub refuses it for decisions,
+  // updates and the like) instead of mine, and where hc.js is, for the harness-hc skill.
+  const agentEnv = id => {
+    const env = { ...process.env, HARNESS_LAUNCH_ID: id, HARNESS_HC: path.join(__dirname, 'hc.js'), HARNESS_HUB: hub(),
+      HARNESS_TOKEN: token ? `a.${id}.${require('node:crypto').createHmac('sha256', token).update(id).digest('hex').slice(0, 32)}` : '' };
+    for (const k of STRIP_ENV) delete env[k];
+    return env;
+  };
   api.reconnect = () => ws?.close();
   const send = msg => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg)); };
   const out = (id, data) => { bufs.set(id, ((bufs.get(id) || '') + data).slice(-BUFFER)); send({ t: 'out', id, data }); };
@@ -255,8 +262,7 @@ function start({ hub, token, machine }) {
       if (model) args.push('--model', model);
       if (resume) args.push('--resume', String(resume));
       else if (prompt || repo) args.push(prompt || `/${sdlc.PLUGIN}:sdlc ${item}`);
-      const env = { ...process.env, HARNESS_LAUNCH_ID: id };
-      for (const k of STRIP_ENV) delete env[k];
+      const env = agentEnv(id);
       const p = spawnPty(id, CLAUDE, args, { name: 'xterm-256color', cols, rows, cwd, env }, { kind: 'launch', cwd, item });
       ptys.set(id, p);
       work.set(id, { cwd, item, last: null });
@@ -283,8 +289,7 @@ function start({ hub, token, machine }) {
   function runCommand({ id, item, command, dir, cols, rows }) {
     const cwd = dir ? path.resolve(ROOTS[0], dir) : ROOTS[0];
     if (!ROOTS.some(r => inside(cwd, r)) || !fs.existsSync(cwd)) throw new Error(`cwd ${cwd} is not a folder under ${ROOTS.join(', ')}`);
-    const env = { ...process.env, HARNESS_LAUNCH_ID: id };
-    for (const k of STRIP_ENV) delete env[k];
+    const env = agentEnv(id);
     const p = spawnPty(id, command[0], command.slice(1), { name: 'xterm-256color', cols, rows, cwd, env }, { kind: 'command', cwd, item });
     ptys.set(id, p);
     p.onData(data => out(id, data));
@@ -298,8 +303,7 @@ function start({ hub, token, machine }) {
   async function here({ client, cwd, args, cols, rows }) {
     const id = crypto.randomUUID();
     const branch = await git(cwd, 'rev-parse', '--abbrev-ref', 'HEAD').catch(() => null);
-    const env = { ...process.env, HARNESS_LAUNCH_ID: id };
-    for (const k of STRIP_ENV) delete env[k];
+    const env = agentEnv(id);
     let p;
     try { p = spawnPty(id, CLAUDE, args, { name: 'xterm-256color', cols, rows, cwd, env }, { kind: 'here', cwd }); } catch (err) {
       client.send(JSON.stringify({ t: 'exit', code: 1, error: String(err.message || err) }));
