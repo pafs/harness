@@ -62,10 +62,11 @@ function matcher(cfg) {
     included: (root, rel) => inc.some(x => x.root === root && x.re.test(rel)),
   };
 }
-// Never copied, whatever mirror.json says: .git (bundles), Claude's credentials and per-machine settings,
-// the hub's own files (they travel through /api/mirror/db and /config), this folder.
+// Never copied, whatever mirror.json says: .git (bundles), Claude's credentials and per-machine settings
+// (settings.json, plugins/ with its install paths, skills/synced/ that Claude keeps in sync itself), the
+// hub's own files (they travel through /api/mirror/db and /config), this folder.
 const never = (root, rel) => /(^|\/)\.git(\/|$)/.test(rel) || /(^|\/)(harness\.db(-\w+)?|\.harness-token|\.harness-telegram|\.harness-mirror)(\/|$)/.test(rel)
-  || rel.endsWith('.harness-tmp') || (root === 'claude' && /^(\.credentials\.json|settings(\.local)?\.json)$/.test(rel));
+  || rel.endsWith('.harness-tmp') || (root === 'claude' && /^(\.credentials\.json|settings(\.local)?\.json|plugins\/|skills\/synced\/)/.test(rel));
 const wanted = (cfg, root, rel) => !!cfg && Object.hasOwn(roots(), root) && !never(root, rel) && !rel.split('/').includes('..')
   && matcher(cfg).included(root, rel) && !matcher(cfg).excluded(rel, false);
 const absOf = (root, rel) => path.join(roots()[root], ...rel.split('/'));
@@ -343,7 +344,7 @@ async function pull() {
     const d = await (await hubCall('/api/mirror/discover', { machine: FROM })).json();
     return { text: `nothing copied yet: ${FROM} has no mirror.json; discovery ${d.status}${d.id ? ` (queue #${d.id})` : ''}: approve its proposal in the queue` };
   }
-  const copied = readJson('copied.json', {}), seen = new Set();
+  const copied = readJson('copied.json', {}), seen = new Set(), kept = [];
   let sent = 0;
   for (const e of man.entries) {
     const key = `${e.root}:${e.mac}`, dst = absOf(e.root, e.mac);
@@ -352,6 +353,7 @@ async function pull() {
     const cur = copied[key], st = fs.statSync(dst, { throwIfNoEntry: false });
     if (cur && cur.sha === e.sha && st && st.size === cur.size && Math.round(st.mtimeMs) === cur.mtime) continue;
     if (st && await hashFile(dst) === e.sha) { copied[key] = { sha: e.sha, size: st.size, mtime: Math.round(st.mtimeMs), pc: e.rel }; continue; }
+    if (st && !cur) { kept.push(key); continue; } // this machine's own file, which the copy never wrote: never replaced
     const tmp = await download(e.root, e.rel, dst);
     if (await hashFile(tmp) !== e.sha) { fs.rmSync(tmp); continue; } // changed while copying: next run
     if (st) aside(dst, 'trash', e.root, e.mac);
@@ -374,9 +376,10 @@ async function pull() {
   const s = { ...state(), lastCopy: Date.now(), map: man.map, self: ctx.machine, from: FROM };
   writeJson('state.json', s);
   const report = { machine: ctx.machine, from: FROM, at: s.lastCopy, files: Object.keys(copied).length, repos: man.repos.length, sent, removed,
-    big: man.big.length, unmatched: man.unmatched, errors, newFolders: man.newFolders };
+    big: man.big.length, unmatched: man.unmatched, errors, newFolders: man.newFolders, kept };
   await hubCall('/api/mirror/report', report).catch(() => {});
   return { ...report, text: `copied: ${sent} file(s) sent, ${removed} removed, ${report.files} files and ${report.repos} repos in the copy`
+    + (kept.length ? `, ${kept.length} kept as they are here (this machine's own, differing): ${kept.slice(0, 5).join(', ')}${kept.length > 5 ? ', …' : ''}` : '')
     + (man.big.length ? `, ${man.big.length} over maxFileMB skipped` : '') + (man.unmatched.length ? `, memory of ${man.unmatched.length} project(s) not matched` : '')
     + (errors.length ? `\nerrors: ${errors.join('; ')}` : '') };
 }
@@ -587,6 +590,7 @@ if (require.main === module) {
   assert.ok(!m.excluded('x/y.js', false) && !m.excluded('x/logs', true));
   assert.ok(never('projects', 'r/.git/config') && never('claude', '.credentials.json') && never('claude', 'settings.json') && !never('claude', 'skills/settings.json'));
   assert.ok(never('projects', 'HARNESS/harness.db') && never('projects', 'x/.harness-token'));
+  assert.ok(never('claude', 'plugins/installed_plugins.json') && never('claude', 'skills/synced/x/manifest.json') && !never('claude', 'skills/mine/SKILL.md'));
   assert.equal(ccName('/Users/me/projects/Transformers'), '-Users-me-projects-Transformers');
   assert.equal(ccName('C:\\Users\\me\\projects\\x.y'), 'C--Users-me-projects-x-y');
   // 12:00 and 17:00 in Warsaw (CET, UTC+1 in December).

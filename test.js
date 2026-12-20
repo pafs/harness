@@ -936,6 +936,9 @@ async function waitUp(url) {
   const pcMem = path.join(env.CLAUDE_CONFIG_DIR, 'projects', memName(pcDemo), 'memory');
   fs.mkdirSync(pcMem, { recursive: true });
   fs.writeFileSync(path.join(pcMem, 'm.md'), 'remember this');
+  fs.writeFileSync(path.join(env.CLAUDE_CONFIG_DIR, 'CLAUDE.md'), 'pc rules');
+  fs.mkdirSync(macClaude, { recursive: true });
+  fs.writeFileSync(path.join(macClaude, 'CLAUDE.md'), 'mac rules'); // the standby's own: never replaced
   const wt13 = path.join(env.HARNESS_REPOS, '.harness-wt', 'demo-M13'); // an agent branch with uncommitted work
   g(pcDemo, 'worktree', 'add', '-q', '-b', 'harness/M13', wt13);
   fs.writeFileSync(path.join(wt13, 'a.txt'), 'committed');
@@ -967,6 +970,8 @@ async function waitUp(url) {
   assert.equal(read(macDemo, '.claude', 'state', 'notes.json'), 'pc notes');
   assert.equal(fs.existsSync(path.join(macDemo, 'node_modules')), false, 'an excluded path never arrives');
   assert.equal(read(macClaude, 'projects', memName(macDemo), 'memory', 'm.md'), 'remember this', 'memory, matched to the project');
+  assert.equal(read(macClaude, 'CLAUDE.md'), 'mac rules', "a file the standby had before isn't replaced...");
+  assert.match(mr.text, /1 kept as they are here.*claude:CLAUDE\.md/, '...and is reported');
   assert.equal(g(macDemo, 'rev-parse', 'refs/remotes/pc/harness/M13'), g(pcDemo, 'rev-parse', 'harness/M13'), 'the agent branch as pc/harness/M13');
   assert.equal(g(macDemo, 'show', 'refs/pc/wip/harness/M13:a.txt'), 'uncommitted', 'its uncommitted work as refs/pc/wip/harness/M13');
   assert.equal(JSON.parse(read(macMirror, 'hub', 'config.json')).token, 'secret');
