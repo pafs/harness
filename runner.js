@@ -122,6 +122,8 @@ const server = http.createServer(async (req, res) => {
       launcher.refreshLanes();
       const fp = launcher.prove(event.harness_launch);
       if (fp) event.harness_proving = fp; // the hub holds this Stop's reply until that proof is in
+      const r = launcher.result(event.harness_launch);
+      if (r !== undefined) event.harness_result = r; // a worker's result file (M17), checked by the hub
     }
     const branch = await branchOf(event.cwd);
     queue.push({ machine: MACHINE, ts: Date.now(), branch, event });

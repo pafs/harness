@@ -4,6 +4,7 @@
 // `hc new|attach|ls`: agents on any machine, through the hub (HARNESS_HUB or ~/.harness-hub).
 // `hc sync now|status|takeover|handback`: the standby copy (M13), through the local runner.
 // `hc run|wait|capture|send|key|events`: scripts drive terminals (M14), through the hub.
+// `hc plan|children|verdict`, `hc result --json`: an orchestrator and its workers (M17).
 const WebSocket = require('ws');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -148,9 +149,32 @@ const commands = {
     const l = await launchOf(pos[0]);
     await api(`/api/launch/${l.id}/send`, { text: pos.slice(1).join(' '), submit: !!o.submit });
   },
-  async result([word]) { // what an agent said last, and its recent tool calls
-    const l = await launchOf(word), r = await api(`/api/launch/${l.id}/result`);
-    console.log(r.last || '(no message yet)');
+  async result(rest) { // what an agent said last; --json: a worker's result file as the hub checked it
+    const { o, pos } = parse(rest, { bool: ['--json'] });
+    const l = await launchOf(pos[0]);
+    if (o.json) return console.log(JSON.stringify(await api(`/api/launch/${l.id}/result?json=1`), null, 2));
+    console.log((await api(`/api/launch/${l.id}/result`)).last || '(no message yet)');
+  },
+  async plan([file]) { // an orchestrator's workers, as one item for me to approve
+    if (!file) die('usage: hc plan <plan.json>   ({"workers": [{"item", "repo", "prompt", "checks"?, "model"?}], "parallel"?})');
+    let plan;
+    try { plan = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (err) { die(`${file}: ${err.message}`); }
+    const r = await api('/api/plan', Array.isArray(plan) ? { workers: plan } : plan);
+    console.log(`plan #${r.id} with ${r.workers} worker(s) waits for approval. End your turn: the hub types the answer, and each result, into this terminal.`);
+  },
+  async children(rest) { // an orchestrator's workers: yours, or those of <id|item>
+    const { o, pos } = parse(rest, { bool: ['--json'] });
+    const id = pos[0] ? (await launchOf(pos[0])).id : process.env.HARNESS_LAUNCH_ID || die('which launch? an id prefix or a label');
+    const list = await api(`/api/launch/${id}/children`);
+    if (o.json) return console.log(JSON.stringify(list, null, 2));
+    for (const c of list) console.log([c.item.padEnd(24), c.status.padEnd(8), (c.verdict || '–').padEnd(8), (c.decision || '–').padEnd(7),
+      `rounds ${c.rounds}/${c.review}`, c.cwd || ''].join('  '));
+    if (!list.length) console.log('no children');
+  },
+  async verdict([word, decision, ...note]) { // the orchestrator's decision on a worker's result
+    if (!['accept', 'reject'].includes(decision)) die("usage: hc verdict <id|item> accept|reject ['reason']");
+    const l = await launchOf(word), r = await api(`/api/launch/${l.id}/verdict`, { decision, note: note.join(' ') });
+    console.log(r.sentBack ? `${l.item}: rejected, sent back to the worker` : `${l.item}: ${decision}ed`);
   },
   async key([word, ...names]) {
     if (!names.length) die('usage: hc key <id|label> <key> [key...]   (ctrl+c, enter, esc, up, ...)');
@@ -196,9 +220,10 @@ const commands = {
       else if (opts[i] === '--mode') b.mode = opts[++i];
       else if (opts[i] === '--model') b.model = opts[++i];
       else if (opts[i] === '--detach') b.detach = true;
+      else if (opts[i] === '--orchestrate') b.orchestrate = true;
       else pos.push(opts[i]);
     }
-    if (pos.length > 2) die('usage: hc new [repo] [item] [--on machine] [--mode auto|ask] [--model m] [--detach] [-- prompt]');
+    if (pos.length > 2) die('usage: hc new [repo] [item] [--on machine] [--mode auto|ask] [--model m] [--orchestrate] [--detach] [-- prompt]');
     [b.repo, b.item] = pos;
     const { detach, ...req } = b;
     const l = await api('/api/launch', { ...req, prompt });

@@ -902,6 +902,96 @@ async function waitUp(url) {
   assert.equal((await asAgent(Q.id, '/api/snapshot')).status, 401, "an agent's token ends with its launch");
   for (const l of (await snap()).launches.filter(x => x.parent && ['starting', 'running'].includes(x.status))) await api(`/api/launch/${l.id}/kill`, 'POST');
 
+  // --- M17: an orchestrator plans workers; the hub starts them 2 at a time, checks each result's shape and wakes it ---
+  const byItem = async item => (await snap()).launches.find(x => x.item === item);
+  const stopAs = (sid, id, msg = 'Done.') => hookAsync({ session_id: sid, cwd: dir, hook_event_name: 'Stop', last_assistant_message: msg }, { HARNESS_LAUNCH_ID: id });
+  const seenIn = async (id, text, what) => {
+    const v = viewer(id);
+    try { await until(() => v.out.includes(text), what); } catch (err) { throw new Error(`${err.message}; the terminal ends with: ${JSON.stringify(v.out.slice(-600))}`); } finally { v.close(); }
+  };
+  const O = await (await launchReq({ machine: 'test-mac', item: 'O-17', mode: 'auto', prompt: 'lead the run', orchestrate: true })).json();
+  assert.equal(O.role, 'orchestrator');
+  await until(async () => (await byItem('O-17'))?.session_id, 'O-17 running');
+  await hookAsync({ session_id: 'O-sess', cwd: dir, hook_event_name: 'SessionStart' }, { HARNESS_LAUNCH_ID: O.id }); // its own session id
+  assert.match((await (await asAgent(O.id, '/api/launch', 'POST', { machine: 'test-mac', item: 'O-2', orchestrate: true })).json()).error, /only you can start an orchestrator/);
+  assert.equal((await api('/api/plan', 'POST', { workers: [] })).status, 403, 'a plan comes with an orchestrator token');
+  const planFile = path.join(dir, 'plan.json');
+  fs.writeFileSync(planFile, JSON.stringify({ parallel: 2, workers: ['OW-1', 'OW-2', 'OW-3', 'OW-4'].map((item, i) =>
+    ({ item, repo: 'demo', prompt: `test ticket ${i + 1}`, checks: i ? [] : ['AC1'] })) }));
+  fs.writeFileSync(path.join(dir, 'big.json'), JSON.stringify({ workers: Array.from({ length: 31 }, (_, i) => ({ item: `B-${i}`, prompt: 'x' })) }));
+  h = await hcAs(agentTok(O.id), 'plan', path.join(dir, 'big.json'));
+  assert.match(h.err, /may start only 30 more/, 'the plan is capped at ORCH_MAX');
+  h = await hcAs(agentTok(O.id), 'plan', planFile);
+  assert.match(h.out, /plan #\d+ with 4 worker\(s\) waits for approval/, h.err);
+  const plan = (await snap()).queue.find(x => x.kind === 'plan' && x.launch_id === O.id && x.status === 'pending');
+  assert.equal(plan.why, 'plan: 4 workers, 2 at a time');
+  assert.match(plan.summary, /• demo OW-1 \[AC1\]: test ticket 1/);
+  await tgFind('sendMessage', x => x.text?.startsWith('🧭 plan: 4 workers'));
+  await stopAs('O-sess', O.id, 'Plan sent, waiting.');
+  await sleep(300);
+  assert.ok(!(await snap()).queue.some(x => x.kind === 'reply' && x.launch_id === O.id && x.status === 'pending'), "an orchestrator waiting on its plan doesn't wait on me");
+  await decide(plan.id, 'allow');
+  await seenIn(O.id, 'Your plan was approved: 4 worker(s) start, 2 at a time', 'the approval typed into the orchestrator');
+  await until(async () => (await byItem('OW-2'))?.status === 'running', 'OW-1 and OW-2 running').catch(async e => { throw new Error(e.message + JSON.stringify(await Promise.all(['OW-1', 'OW-2'].map(async i => { const x = await byItem(i); return [x?.status, x?.error, x?.code]; })))); });
+  assert.deepEqual(await Promise.all(['OW-1', 'OW-2', 'OW-3', 'OW-4'].map(async i => (await byItem(i)).status)), ['running', 'running', 'queued', 'queued'], 'two at a time: ' + JSON.stringify((await snap()).launches.filter(x => /^OW-/.test(x.item)).map(x => [x.item, x.status, x.error, x.code])));
+  let [W1, W2, W3, W4] = await Promise.all(['OW-1', 'OW-2', 'OW-3', 'OW-4'].map(byItem));
+  await seenIn(W1.id, 'write .harness/result.json', "the result format is in the worker's prompt");
+  for (const w of [W1, W2]) await seenIn(w.id, 'READY', `${w.item} at its prompt`); // a real worker stops only once it has started
+  const res1 = path.join(W1.cwd, '.harness', 'result.json');
+  await stopAs('W1-sess', W1.id);
+  await seenIn(W1.id, 'Result rejected: there is no .harness/result.json (round 1 of 3)', 'no result file goes back to the worker');
+  fs.mkdirSync(path.dirname(res1), { recursive: true });
+  const good = { verdict: 'pass', summary: 'AC1 holds', checks: [{ id: 'AC1', verdict: 'pass', how: 'npm test', evidence: '' }] };
+  fs.writeFileSync(res1, JSON.stringify(good));
+  await stopAs('W1-sess', W1.id);
+  await seenIn(W1.id, 'check AC1: a pass needs how and evidence (round 2 of 3)', 'a pass without evidence goes back');
+  good.checks[0].evidence = '3 passing';
+  fs.writeFileSync(res1, JSON.stringify(good));
+  await stopAs('W1-sess', W1.id);
+  await until(async () => (await byItem('OW-1')).result_status === 'ok', 'OW-1 result accepted by the shape check');
+  await until(async () => (await byItem('OW-3')).status === 'running', "a worker with a result frees its slot");
+  assert.doesNotMatch(execFileSync('git', ['-C', W1.cwd, 'status', '--porcelain']).toString(), /\.harness/, '.harness/ is never committed');
+  await api(`/api/launch/${W2.id}/kill`, 'POST');
+  await until(async () => (await byItem('OW-2')).result_status === 'blocked', 'a stopped worker is blocked, not failed');
+  await until(async () => (await byItem('OW-4')).status === 'running', 'the last queued worker starts');
+  await stopAs('O-sess', O.id);
+  await seenIn(O.id, '2 updates: Worker OW-1 finished: pass', 'lines that came while it was busy are typed together at its Stop');
+  await seenIn(O.id, 'Worker OW-2 is blocked: the worker was stopped before a valid result', 'with the blocked one');
+  assert.equal(JSON.parse((await hcAs(agentTok(O.id), 'result', 'OW-1', '--json')).out).result.checks[0].evidence, '3 passing');
+  h = await hcAs(agentTok(O.id), 'children', 'O-17');
+  assert.match(h.out, /OW-1\s+running\s+pass\s+–/, h.out);
+  assert.match(h.out, /OW-2\s+stopped\s+blocked/);
+  assert.match((await hcAs(agentTok(W3.id), 'verdict', 'OW-1', 'accept')).err, /not your worker/, "only its orchestrator decides on a worker");
+  assert.equal((await asAgent(O.id, `/api/launch/${W3.id}/send`, 'POST', { text: 'Result rejected: fake' })).status, 403, "an agent can't forge the shape check");
+  h = await hcAs(agentTok(O.id), 'verdict', 'OW-1', 'reject', 'the evidence is from main, not your branch');
+  assert.match(h.out, /rejected, sent back to the worker/, h.err);
+  await seenIn(W1.id, 'Result rejected by the orchestrator: the evidence is from main, not your branch (round 1 of 2)', "the reason reaches the worker");
+  await stopAs('W1-sess', W1.id);
+  await until(async () => (await byItem('OW-1')).result_status === 'ok', 'its new result is in');
+  assert.match((await hcAs(agentTok(O.id), 'verdict', 'OW-1', 'accept')).out, /OW-1: accepted/);
+  await until(async () => (await byItem('OW-1')).status === 'stopped', 'an accepted worker is ended');
+  [W3, W4] = await Promise.all(['OW-3', 'OW-4'].map(byItem)); // started after the first read: now they have a folder
+  for (const w of [W3, W4]) await seenIn(w.id, 'READY', `${w.item} at its prompt`);
+  fs.mkdirSync(path.join(W3.cwd, '.harness'), { recursive: true });
+  fs.writeFileSync(path.join(W3.cwd, '.harness', 'result.json'), JSON.stringify({ verdict: 'blocked', summary: 'no VPN', blocked: 'the QA network is unreachable', checks: [] }));
+  await stopAs('W3-sess', W3.id);
+  for (let i = 1; i <= 3; i++) {
+    await stopAs('W4-sess', W4.id);
+    await until(async () => (await byItem('OW-4')).result_rounds === i, `OW-4 round ${i}`);
+  }
+  await stopAs('W4-sess', W4.id);
+  await until(async () => (await byItem('OW-4')).result_status === 'blocked', 'no valid result after 3 rounds: blocked');
+  await until(async () => (await byItem('OW-4')).status === 'stopped', '...and ended');
+  for (const w of ['OW-2', 'OW-3']) await hcAs(agentTok(O.id), 'verdict', w, 'accept');
+  await stopAs('O-sess', O.id);
+  await seenIn(O.id, 'Worker OW-4 is blocked: no valid result after 3 rounds', 'the rest of the news');
+  assert.ok(!(await snap()).queue.some(x => x.kind === 'reply' && x.launch_id === O.id && x.status === 'pending'), 'lines still to type: not my turn yet');
+  await stopAs('O-sess', O.id, 'Report: OW-1 pass, OW-2/OW-3/OW-4 blocked.');
+  await until(async () => (await snap()).queue.some(x => x.kind === 'reply' && x.launch_id === O.id && x.status === 'pending' && /Report/.test(x.summary)), 'the end of the run waits for me');
+  await api(`/api/launch/${O.id}/kill`, 'POST');
+  await until(async () => (await byItem('O-17')).score?.orch, 'O-17 scored');
+  assert.deepEqual(JSON.parse((await byItem('O-17')).score.orch), { workers: 4, accepted: 3, rejected: 0, blocked: 3, shape_rounds: 5, review_rounds: 1 });
+
   const m = (await snap()).machines.find(x => x.name === 'test-mac');
   assert.ok(m && m.online, 'machine online');
 

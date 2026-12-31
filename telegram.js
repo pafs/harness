@@ -25,6 +25,7 @@ function itemText(q) {
   if (q.kind === 'reply') return `💬 Waiting for you${q.why && q.why !== 'waiting for you' ? ` (${q.why})` : ''}\n${where}\n\n${q.summary}\n\nReply to this message to answer, or tap Continue.`;
   if (q.kind === 'grant') return `🔑 ${q.why}\n${where}\n\n${q.summary}`;
   if (q.kind === 'contract') return `📜 ${q.why}\n${where}\n\n${q.summary}\n\nReply to this message to refuse with a note for the agent.`;
+  if (q.kind === 'plan') return `🧭 ${q.why}\n${where}\n\n${q.summary}\n\nReply to this message to refuse with a note for the orchestrator.`;
   const head = q.kind === 'prompt' ? '🔔 Permission prompt' : `⚠️ Needs approval: ${q.why}`;
   const tail = answerable(q) ? 'Reply to this message to deny with a note.' : 'Answer it in the terminal.';
   return `${head}\n${where}\n\n${q.summary}\n\n${tail}`;
@@ -41,6 +42,7 @@ function buttons(q) {
   if (q.kind === 'reply') return { inline_keyboard: [[{ text: '▶️ Continue', callback_data: `d:${q.id}:allow` }], terminalBtn(q)] };
   if (q.kind === 'grant') return { inline_keyboard: [[{ text: '✅ Grant', callback_data: `d:${q.id}:allow` }, { text: '⛔ Keep asking', callback_data: `d:${q.id}:deny` }]] };
   if (q.kind === 'contract') return { inline_keyboard: [[{ text: '✅ Approve contract', callback_data: `d:${q.id}:allow` }, { text: '⛔ Refuse', callback_data: `d:${q.id}:deny` }]] };
+  if (q.kind === 'plan') return { inline_keyboard: [[{ text: '✅ Start workers', callback_data: `d:${q.id}:allow` }, { text: '⛔ Refuse', callback_data: `d:${q.id}:deny` }]] };
   return { inline_keyboard: [[{ text: '✅ Approve', callback_data: `d:${q.id}:allow` }, { text: '⛔ Deny', callback_data: `d:${q.id}:deny` }], terminalBtn(q)] };
 }
 

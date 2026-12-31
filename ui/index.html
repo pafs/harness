@@ -304,7 +304,7 @@
       row.append(el('span', 'title', title), el('span', 'meta', q.machine),
         el('span', 'meta right', open ? ago(now - q.created) + ' ago' : doneText(q)));
       card.append(row, el('div', 'why', (WHY[q.kind] || (x => 'policy: ' + x.why))(q)));
-      card.append(el('div', 'activity' + (q.kind === 'reply' || q.kind === 'contract' ? ' msg' : ''), q.summary));
+      card.append(el('div', 'activity' + (q.kind === 'reply' || q.kind === 'contract' || q.kind === 'plan' ? ' msg' : ''), q.summary));
       if (open) {
         const actions = el('div', 'actions');
         const note = el(q.kind === 'reply' ? 'textarea' : 'input', 'note');
@@ -325,6 +325,7 @@
           actions.append(note, send, btn('Continue', '', 'allow'), btn('Dismiss', '', 'terminal'));
         } else if (q.kind === 'grant') actions.append(btn('Grant', 'allow', 'allow'), btn('Keep asking', 'deny', 'deny'));
         else if (q.kind === 'contract') actions.append(btn('Approve contract', 'allow', 'allow'), btn('Refuse', 'deny', 'deny'), note);
+        else if (q.kind === 'plan') actions.append(btn('Start workers', 'allow', 'allow'), btn('Refuse', 'deny', 'deny'), note);
         else actions.append(btn('Approve', 'allow', 'allow'), btn('Deny', 'deny', 'deny'), btn('Answer in terminal', '', 'terminal'), note);
         if (q.launch_id) actions.append(attachBtn(q.launch_id, title));
         card.append(actions);
@@ -333,7 +334,7 @@
     }
   }
 
-  const LAUNCH_C = { starting: 'running', running: 'running', exited: 'done', stopped: 'idle', failed: 'failed' };
+  const LAUNCH_C = { queued: 'idle', starting: 'running', running: 'running', exited: 'done', stopped: 'idle', failed: 'failed' };
   function attachBtn(id, title) {
     const b = el('button', '', 'Open terminal');
     b.onclick = () => attach(id, title);
@@ -403,7 +404,17 @@
       // Lineage (M15): which agent started this one, and which it started.
       const parent = l.parent && launches.find(x => x.id === l.parent), kids = launches.filter(x => x.parent === l.id);
       if (l.parent) row.append(el('span', 'meta', `↳ from ${parent ? parent.item : l.parent.slice(0, 8)}`));
-      if (kids.length) row.append(el('span', 'meta', `⤷ ${kids.map(x => x.item).join(', ')}`));
+      if (kids.length && l.role !== 'orchestrator') row.append(el('span', 'meta', `⤷ ${kids.map(x => x.item).join(', ')}`));
+      if (l.role === 'orchestrator') { // M17: the run in counts
+        const n = f => kids.filter(f).length, w = kids.filter(x => x.mode !== 'command');
+        row.append(el('span', 'meta', `🧭 ${w.length} workers: ${[[n(x => x.status === 'queued'), 'queued'], [n(x => live(x) && !x.result_status), 'working'],
+          [n(x => x.result_status && !x.decision), 'to review'], [n(x => x.decision === 'accept'), 'accepted'], [n(x => x.decision === 'reject' && !live(x)), 'rejected'],
+          [n(x => x.result_status === 'blocked'), 'blocked']].filter(([k]) => k).map(([k, t]) => `${k} ${t}`).join(' · ') || 'none yet'}`));
+      }
+      if (l.result || l.result_rounds) { // a worker's result and its orchestrator's decision
+        const r = l.result ? JSON.parse(l.result) : null;
+        row.append(el('span', 'meta', `result: ${r ? r.verdict : 'rejected shape'}${l.result_rounds ? ` (shape ${l.result_rounds}×)` : ''}${l.decision ? ` · ${l.decision}ed${l.decision_note ? ': ' + l.decision_note : ''}` : ''}`));
+      }
       row.append(el('span', 'status right', st ? (item ? 'needs you' : LABELS[st] || st) : l.status));
       const lane = l.lane ? JSON.parse(l.lane) : null, grants = JSON.parse(l.grants || '[]');
       const sch = l.schedule_id && schedules.find(x => x.id === l.schedule_id);
@@ -1003,6 +1014,11 @@
       line('Cheats', ...(d.cheats?.length ? d.cheats.map(c => `${c.kind}: ${c.text}${c.q ? ` · queue #${c.q} → ${STATUS_TEXT[c.status] || c.status || '?'}${c.note ? ` (${c.note})` : ''}` : ' · caught by the verifier'}`) : ['none caught']));
       line('Feedback', ...(d.feedback?.length ? d.feedback.map((f, i) => `round ${i + 1}: ${f}`) : ['no proof feedback sent']));
       line('Tests', x.tests ? `last of ${x.tests} run${x.tests === 1 ? '' : 's'}: ${x.exec}${x.test_cmd ? '  ·  ' + x.test_cmd : ''}` : 'no test run in the session');
+      const w = d.worker, r = w?.result; // M17
+      if (w) line('Result', r ? `${r.verdict}: ${r.summary}` : 'none', ...(r?.checks || []).map(c => `${c.id} ${c.verdict}: ${c.how || ''}${c.evidence ? '  →  ' + String(c.evidence).slice(0, 300) : ''}`),
+        `shape check: ${w.rounds} round${w.rounds === 1 ? '' : 's'} sent back · orchestrator: ${w.decision || 'no decision'}${w.note ? ` (${w.note})` : ''}${w.review ? ` · ${w.review} review round${w.review === 1 ? '' : 's'}` : ''}`);
+      if (d.orch) line('Workers', `${d.orch.workers} workers · ${d.orch.accepted} accepted · ${d.orch.rejected} rejected · ${d.orch.blocked} blocked`,
+        `results sent back: ${d.orch.shape_rounds} by the shape check, ${d.orch.review_rounds} by the orchestrator`);
       const actions = el('div', 'actions');
       const tl = el('button', '', 'Open timeline');
       tl.onclick = () => { scoresDlg.close(); openTimeline(d.machine, d.transcript, `${x.repo} · ${x.item}`); };

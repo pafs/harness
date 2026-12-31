@@ -9,6 +9,7 @@ const { WebSocketServer } = require('ws');
 const sdlc = require('./sdlc');
 const policy = require('./policy');
 const { cron } = require('./schedule');
+const orch = require('./orchestrate');
 
 const PORT = Number(process.env.HARNESS_HUB_PORT || 7800);
 const HOST = process.env.HARNESS_HUB_HOST || '127.0.0.1'; // set to the Tailscale IP on the PC
@@ -42,6 +43,7 @@ db.exec(`
     id INTEGER PRIMARY KEY, cron TEXT, repo TEXT, item TEXT, machine TEXT, mode TEXT, prompt TEXT,
     last_run INTEGER, last_launch TEXT, last_error TEXT, created INTEGER);
   CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
+  CREATE TABLE IF NOT EXISTS inbox (id INTEGER PRIMARY KEY, parent TEXT, child TEXT, line TEXT, created INTEGER, delivered INTEGER);
 `);
 const kvGet = k => { const r = db.prepare('SELECT v FROM kv WHERE k = ?').get(k); return r ? JSON.parse(r.v) : null; };
 const kvSet = (k, v) => db.prepare('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)').run(k, JSON.stringify(v));
@@ -55,7 +57,11 @@ for (const sql of ['ALTER TABLE queue ADD COLUMN tg_msg INTEGER', 'ALTER TABLE q
   'ALTER TABLE launches ADD COLUMN feedback_total INTEGER', 'ALTER TABLE launches ADD COLUMN proof_log TEXT', 'ALTER TABLE launches ADD COLUMN cheat_log TEXT',
   'ALTER TABLE scores ADD COLUMN test_cmd TEXT', 'ALTER TABLE launches ADD COLUMN resumed INTEGER', 'ALTER TABLE launches ADD COLUMN parent TEXT',
   'ALTER TABLE launches ADD COLUMN send_log TEXT', 'ALTER TABLE scores ADD COLUMN children INTEGER',
-  'ALTER TABLE launches ADD COLUMN prog_state TEXT', 'ALTER TABLE launches ADD COLUMN prog_text TEXT', 'ALTER TABLE launches ADD COLUMN prog_title TEXT']) try { db.exec(sql); } catch {} // columns added after M2
+  'ALTER TABLE launches ADD COLUMN prog_state TEXT', 'ALTER TABLE launches ADD COLUMN prog_text TEXT', 'ALTER TABLE launches ADD COLUMN prog_title TEXT',
+  'ALTER TABLE launches ADD COLUMN role TEXT', 'ALTER TABLE launches ADD COLUMN parallel INTEGER', 'ALTER TABLE launches ADD COLUMN queued_msg TEXT',
+  'ALTER TABLE launches ADD COLUMN checks TEXT', 'ALTER TABLE launches ADD COLUMN result_raw TEXT', 'ALTER TABLE launches ADD COLUMN result TEXT',
+  'ALTER TABLE launches ADD COLUMN result_status TEXT', 'ALTER TABLE launches ADD COLUMN result_rounds INTEGER', 'ALTER TABLE launches ADD COLUMN decision TEXT',
+  'ALTER TABLE launches ADD COLUMN decision_note TEXT', 'ALTER TABLE launches ADD COLUMN review_rounds INTEGER', 'ALTER TABLE scores ADD COLUMN orch TEXT']) try { db.exec(sql); } catch {} // columns added after M2
 const DONE_MS = Number(process.env.HARNESS_TG_DONE_MIN || 2) * 60_000; // ping when a turn this long finishes
 // A failed proof goes back to the agent this many times before it waits for me (0: always wait for me).
 const PROVE_ROUNDS = Number(process.env.HARNESS_PROVE_ROUNDS ?? 3);
@@ -111,6 +117,8 @@ function ingest({ machine, ts, branch, event: e }) {
   // Tools a plugin calls on its own (some poll every few seconds) aren't the agent working:
   // they'd flip an idle session back to running and flood the log.
   if (String(e.tool_use_id || '').startsWith('toolu_plugin_')) return seen.run(machine, ts);
+  const resultRaw = typeof e.harness_result === 'string' ? e.harness_result : null; // M17: a worker's result file, kept off the event log
+  delete e.harness_result;
   logEvent.run(e.session_id, machine, name, ts, JSON.stringify(e));
   seen.run(machine, ts);
   if (name === 'SubagentStop') return; // ponytail: subagents roll up into the parent session; own cards later
@@ -130,6 +138,7 @@ function ingest({ machine, ts, branch, event: e }) {
   const l = name === 'Stop' && launchId && getLaunch.get(launchId);
   if (l && l.status === 'running') {
     const stop = { session_id: e.session_id, machine, text: String(e.last_assistant_message || '').trim(), cwd: e.cwd, ts };
+    if (orchOf(l)) setLaunch(l.id, { result_raw: resultRaw });
     if (e.harness_proving && PROVE_ROUNDS > 0) {
       setLaunch(l.id, { proof_wait: JSON.stringify({ ...stop, fp: String(e.harness_proving) }) });
       settleProof(getLaunch.get(l.id)); // the result can beat the Stop event to the hub
@@ -152,6 +161,12 @@ function ingest({ machine, ts, branch, event: e }) {
     db.prepare('UPDATE launches SET session_id = ? WHERE id = ?').run(e.session_id, e.harness_launch);
   }
   if (name === 'Stop' && launchId) for (const cb of launchWaiters.get(launchId) || []) cb(); // hc wait --idle
+  if (l && isOrch(l)) { // after the upsert: the session is idle now, so waiting lines can be typed
+    deliver(l.id);
+    const n = busyWorkers(l.id);
+    if (n && getSession.get(e.session_id)?.status === 'idle')
+      db.prepare('UPDATE sessions SET activity = ? WHERE id = ?').run(`waiting on ${n} worker${n === 1 ? '' : 's'}`, e.session_id);
+  }
 }
 
 // Action queue. status: pending -> allow | deny | terminal (answer it in the terminal) | expired.
@@ -226,6 +241,7 @@ function decide(id, status, note, answers) {
   }
   if (l && item.kind === 'contract' && status === 'deny')
     toRunner(l.machine, { t: 'type', id: l.id, text: `Contract not approved${item.note ? ': ' + item.note : ''}. Keep the approved requires/ensures and prove those.` });
+  if (l && item.kind === 'plan') planDecided(l, item, status);
   if (item.kind === 'mirror') mirrorDecided(item).catch(err => tg.notify(`⚠️ Standby copy: ${err.message}`));
   if (l && item.kind === 'grant' && status === 'allow') {
     const { stage, rules } = JSON.parse(item.input);
@@ -261,6 +277,8 @@ function grantFor(launchId, machine, why, e) {
 }
 
 function queueReply(l, stop, note) {
+  if (orchOf(l)) return workerStopped(getLaunch.get(l.id), note); // a worker's stop goes to its orchestrator, not to me
+  if (isOrch(l) && unsettled(l.id)) return; // waiting on its workers or its plan: the hub wakes it
   const g = sdlc.gate(l.lane ? JSON.parse(l.lane) : null);
   const text = (note ? note + '\n\n' : '') + (stop.text || '(no message)');
   tg.queued(getItem.get(insertItem({ session_id: stop.session_id, machine: stop.machine, kind: 'reply', tool: '',
@@ -418,9 +436,9 @@ function snapshot() {
     .map(s => (s.status !== 'done' && !online.has(s.machine) ? { ...s, status: 'stale' }
       : waiting.has(s.id) ? { ...s, status: 'needs_input' } : s));
   for (const m of machines) m.connected = runners.has(m.name);
-  const launches = db.prepare(`SELECT * FROM launches WHERE status IN ('starting', 'running') OR updated > ?
-    ORDER BY created DESC LIMIT 50`).all(now - 86_400_000)
-    .map(l => ({ ...l, score: getScore.get(l.id) || null }));
+  const launches = db.prepare(`SELECT * FROM launches WHERE status IN ('queued', 'starting', 'running') OR updated > ?
+    ORDER BY created DESC LIMIT 100`).all(now - 86_400_000)
+    .map(({ result_raw, queued_msg, ...l }) => ({ ...l, score: getScore.get(l.id) || null }));
   const schedules = db.prepare('SELECT * FROM schedules ORDER BY id').all();
   return { machines, sessions, queue, launches, schedules, defaultMachine: machineFor(''), started: STARTED, now,
     mirror: { epoch: kvGet('epoch'), paused: paused(), copy: kvGet('mirror_report') } };
@@ -482,8 +500,11 @@ function machineFor(name) {
 // model: passed to Claude as --model. contracts: pinned from the start (the benchmark's fixed contracts).
 // command (M14, `hc run`): any program instead of Claude, as [file, ...args], in cwd (default: the repos
 // folder); label names it (unique among running ones) so a script can `hc wait <label>`.
-function launch({ repo, item, machine, mode, prompt, model, contracts, command, cwd, label }, scheduleId = null, parent = null) {
+// orchestrate (M17): this launch plans workers (hc plan) and checks their results. checks: a worker's check ids.
+function launch({ repo, item, machine, mode, prompt, model, contracts, command, cwd, label, orchestrate, checks }, scheduleId = null, parent = null) {
   if (command != null) return launchCommand({ machine, command, cwd, label }, parent);
+  if (orchestrate && parent) throw new Error('refused: only you can start an orchestrator');
+  if (checks != null && !(Array.isArray(checks) && checks.length <= 30 && checks.every(c => CHECK_RE.test(c)))) throw new Error('checks must be a list of ids (letters, digits, . _ -)');
   const p = childOf(parent);
   if (p) mode = p.mode === 'terminal' ? null : p.mode;
   if (paused()) throw new Error(`paused: ${paused().primary} is primary since a takeover (epoch ${paused().epoch}); run hc handback there`);
@@ -496,13 +517,17 @@ function launch({ repo, item, machine, mode, prompt, model, contracts, command, 
   if (mode && !['auto', 'ask'].includes(mode)) throw new Error('mode must be auto or ask');
   if (model && !/^[\w.\[\]-]{1,64}$/.test(model)) throw new Error('bad model name');
   if (contracts != null && !(Array.isArray(contracts) && contracts.every(c => typeof c === 'string'))) throw new Error('contracts must be a list of strings');
-  const busy = db.prepare(`SELECT machine FROM launches WHERE repo = ? AND item = ? AND status IN ('starting', 'running')`).get(shown, item);
+  const busy = db.prepare(`SELECT machine FROM launches WHERE repo = ? AND item = ? AND status IN ('queued', 'starting', 'running')`).get(shown, item);
   if (busy) throw new Error(`${shown} ${item} is already active on ${busy.machine}`);
   const id = crypto.randomUUID(), now = Date.now();
+  const msg = { t: 'launch', id, repo: repo || '', item, mode, prompt, model };
+  const state = isOrch(p) && !freeSlot(p) ? 'queued' : 'starting'; // over its orchestrator's parallel cap: starts when a slot frees
   db.prepare(`INSERT INTO launches (id, repo, item, machine, mode, prompt, status, created, updated, schedule_id, parent)
-    VALUES (?, ?, ?, ?, ?, ?, 'starting', ?, ?, ?, ?)`).run(id, shown, item, target, mode || null, prompt ? String(prompt).slice(0, 4000) : null, now, now, scheduleId, p?.id || null);
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, shown, item, target, mode || null, prompt ? String(prompt).slice(0, 4000) : null, state, now, now, scheduleId, p?.id || null);
   if (model || contracts) setLaunch(id, { model: model || null, contracts: contracts ? JSON.stringify([...contracts].sort()) : null });
-  toRunner(target, { t: 'launch', id, repo: repo || '', item, mode, prompt, model });
+  if (orchestrate || checks) setLaunch(id, { role: orchestrate ? 'orchestrator' : null, checks: checks ? JSON.stringify(checks) : null });
+  if (state === 'queued') setLaunch(id, { queued_msg: JSON.stringify(msg) });
+  else toRunner(target, msg);
   changed();
   return getLaunch.get(id);
 }
@@ -514,9 +539,158 @@ function childOf(parent) {
   if (!parent) return null;
   const depth = l => (l?.parent ? 1 + depth(getLaunch.get(l.parent)) : 0), d = depth(parent);
   if (d + 1 > MAX_DEPTH) throw new Error(`refused: ${parent.item} is ${d} level(s) down already; agents start agents at most ${MAX_DEPTH} levels deep`);
-  const n = db.prepare('SELECT COUNT(*) AS n FROM launches WHERE parent = ?').get(parent.id).n;
-  if (n >= MAX_CHILDREN) throw new Error(`refused: ${parent.item} has started ${n} launches, the most one agent may`);
+  const n = db.prepare('SELECT COUNT(*) AS n FROM launches WHERE parent = ?').get(parent.id).n, max = isOrch(parent) ? ORCH_MAX : MAX_CHILDREN;
+  if (n >= max) throw new Error(`refused: ${parent.item} has started ${n} launches, the most ${isOrch(parent) ? 'an orchestrator' : 'one agent'} may`);
   return parent;
+}
+
+// --- Orchestration (M17). An orchestrator sends a plan of workers; once I approve it, the hub starts them
+// a few at a time, checks the shape of each worker's result (a bad one goes back to the worker), and types
+// one line per result into the orchestrator when it is at its prompt. The orchestrator then checks the
+// content and records accept or reject. Its memory of the run is here (hc children), not in its context.
+const ORCH_MAX = Number(process.env.HARNESS_ORCH_MAX || 30), ORCH_PARALLEL = Number(process.env.HARNESS_ORCH_PARALLEL || 3);
+const RESULT_ROUNDS = Number(process.env.HARNESS_RESULT_ROUNDS ?? 3), REVIEW_ROUNDS = 2;
+const REJECTED = 'Result rejected:', REJECTED_BY = 'Result rejected by the orchestrator:';
+const CHECK_RE = /^[\w.-]{1,40}$/;
+const isOrch = l => l?.role === 'orchestrator';
+const orchOf = l => { const p = l?.parent && getLaunch.get(l.parent); return isOrch(p) ? p : null; };
+// Working: started and without a result yet. A worker whose result waits for review holds no slot.
+const WORKING = `status IN ('starting', 'running') AND result_status IS NULL AND COALESCE(mode, '') != 'command'`;
+const freeSlot = p => db.prepare(`SELECT COUNT(*) AS n FROM launches WHERE parent = ? AND ${WORKING}`).get(p.id).n < (p.parallel || ORCH_PARALLEL);
+const busyWorkers = id => db.prepare(`SELECT COUNT(*) AS n FROM launches WHERE parent = ? AND (status = 'queued' OR (${WORKING}))`).get(id).n;
+// Anything the hub still owes the orchestrator: a worker at work or queued, an undelivered line, a plan I haven't decided.
+const unsettled = id => busyWorkers(id) + db.prepare('SELECT COUNT(*) AS n FROM inbox WHERE parent = ? AND delivered IS NULL').get(id).n
+  + db.prepare(`SELECT COUNT(*) AS n FROM queue WHERE launch_id = ? AND kind = 'plan' AND status = 'pending'`).get(id).n;
+
+function startQueued(parentId) {
+  const p = parentId && getLaunch.get(parentId);
+  if (!isOrch(p) || !ACTIVE.has(p.status)) return;
+  for (const q of db.prepare(`SELECT * FROM launches WHERE parent = ? AND status = 'queued' ORDER BY created, rowid`).all(p.id)) {
+    if (!freeSlot(p)) break;
+    setLaunch(q.id, { status: 'starting', queued_msg: null });
+    toRunner(q.machine, JSON.parse(q.queued_msg));
+  }
+  changed();
+}
+
+// A line for the orchestrator, typed as its next prompt once it is at its prompt (now, or at its next Stop).
+function notify(o, child, line) {
+  db.prepare('INSERT INTO inbox (parent, child, line, created) VALUES (?, ?, ?, ?)').run(o.id, child?.id || null, line, Date.now());
+  deliver(o.id);
+}
+function deliver(id) {
+  const l = getLaunch.get(id), s = l?.status === 'running' && l.session_id && getSession.get(l.session_id);
+  if (!s || s.status !== 'idle') return;
+  const rows = db.prepare('SELECT id, line FROM inbox WHERE parent = ? AND delivered IS NULL ORDER BY id').all(id);
+  if (!rows.length) return;
+  const text = rows.length === 1 ? rows[0].line : `${rows.length} updates: ${rows.map(r => r.line).join(' | ')}`;
+  if (!toRunner(l.machine, { t: 'type', id: l.id, text: text.slice(0, 8000) })) return;
+  const now = Date.now();
+  for (const r of rows) db.prepare('UPDATE inbox SET delivered = ? WHERE id = ?').run(now, r.id);
+  // ponytail: busy from now until its UserPromptSubmit, so a second line isn't typed into the same prompt
+  db.prepare(`UPDATE sessions SET status = 'running', activity = ? WHERE id = ?`).run('prompt: ' + clip(text), s.id);
+}
+
+function submitPlan(o, { workers, parallel } = {}) {
+  if (!isOrch(o)) throw new Error('refused: only an orchestrator (hc new --orchestrate) can send a plan');
+  if (!Array.isArray(workers) || !workers.length) throw new Error('workers must be a non-empty list');
+  if (parallel != null && !(Number.isInteger(parallel) && parallel >= 1 && parallel <= 10)) throw new Error('parallel must be 1 to 10');
+  const left = ORCH_MAX - db.prepare('SELECT COUNT(*) AS n FROM launches WHERE parent = ?').get(o.id).n;
+  if (workers.length > left) throw new Error(`refused: ${workers.length} workers, but ${o.item} may start only ${left} more`);
+  const items = new Set();
+  const clean = workers.map(w => {
+    if (!w || typeof w !== 'object' || !ITEM_RE.test(w.item || '')) throw new Error(`bad worker item "${w?.item}" (letters, digits, . _ -, max 64)`);
+    if (items.has(w.item)) throw new Error(`${w.item} is in the plan twice`);
+    items.add(w.item);
+    if (w.repo != null && typeof w.repo !== 'string') throw new Error(`${w.item}: repo must be a string`);
+    if (typeof w.prompt !== 'string' || !w.prompt.trim() || w.prompt.length > 8000) throw new Error(`${w.item}: prompt required (max 8000 characters)`);
+    const checks = w.checks ?? [];
+    if (!Array.isArray(checks) || checks.length > 30 || !checks.every(c => CHECK_RE.test(c))) throw new Error(`${w.item}: checks must be a list of ids (letters, digits, . _ -)`);
+    if (w.model != null && !/^[\w.\[\]-]{1,64}$/.test(w.model)) throw new Error(`${w.item}: bad model name`);
+    if (w.machine != null && typeof w.machine !== 'string') throw new Error(`${w.item}: machine must be a string`);
+    return { item: w.item, repo: w.repo || null, prompt: w.prompt, checks, model: w.model || null, machine: w.machine || null };
+  });
+  for (const q of db.prepare(`SELECT id FROM queue WHERE launch_id = ? AND kind = 'plan' AND status = 'pending'`).all(o.id)) decide(q.id, 'expired', 'a newer plan');
+  const at = parallel || o.parallel || ORCH_PARALLEL;
+  const summary = clean.map(w => `• ${w.repo || 'root'} ${w.item}${w.checks.length ? ` [${w.checks.join(', ')}]` : ''}${w.model ? ` (${w.model})` : ''}: ${clip(w.prompt, 200)}`).join('\n');
+  const id = insertItem({ session_id: o.session_id, machine: o.machine, kind: 'plan', summary: summary.length > 3500 ? summary.slice(0, 3500) + '…' : summary,
+    input: { workers: clean, parallel: parallel || null }, why: `plan: ${clean.length} worker${clean.length === 1 ? '' : 's'}, ${at} at a time`, cwd: o.cwd, launch_id: o.id });
+  tg.queued(getItem.get(id));
+  changed();
+  return { id, workers: clean.length };
+}
+function planDecided(o, item, status) {
+  if (status === 'expired' || !ACTIVE.has(o.status)) return;
+  if (status !== 'allow') return notify(o, null, `Your plan was not approved${item.note ? `: ${item.note}` : ''}.`);
+  const { workers, parallel } = JSON.parse(item.input);
+  if (parallel) setLaunch(o.id, { parallel });
+  const failed = [];
+  for (const w of workers) {
+    try {
+      launch({ repo: w.repo, item: w.item, machine: w.machine || o.machine, prompt: w.prompt + orch.resultInstructions(w.checks), model: w.model, checks: w.checks }, null, getLaunch.get(o.id));
+    } catch (err) { failed.push(`${w.item}: ${err.message}`); }
+  }
+  notify(o, null, `Your plan was approved: ${workers.length - failed.length} worker(s) start, ${parallel || o.parallel || ORCH_PARALLEL} at a time.`
+    + `${failed.length ? ` Not started: ${failed.join('; ')}.` : ''} The hub tells you as each one finishes; end your turn until then.`);
+}
+
+// A worker stopped: check its result's shape. A bad one goes back to it, up to RESULT_ROUNDS times.
+function workerStopped(l, note) {
+  if (l.result_status) return; // its result is in; the orchestrator decides
+  const o = orchOf(l), r = orch.checkResult(l.result_raw, JSON.parse(l.checks || '[]'));
+  if (r.result) {
+    setLaunch(l.id, { result: JSON.stringify(r.result), result_status: 'ok', result_raw: null });
+    notify(o, l, `Worker ${l.item} finished: ${r.result.verdict}${note ? ` (${clip(note, 120)})` : ''}. Read it with hc result ${l.item} --json, check it, then hc verdict ${l.item} accept|reject.`);
+    return startQueued(o.id);
+  }
+  const rounds = l.result_rounds || 0;
+  if (rounds < RESULT_ROUNDS) {
+    setLaunch(l.id, { result_rounds: rounds + 1 });
+    toRunner(l.machine, { t: 'type', id: l.id, text: `${REJECTED} ${r.problems.join('; ')} (round ${rounds + 1} of ${RESULT_ROUNDS}). Write .harness/result.json again, then stop.` });
+    return;
+  }
+  blockWorker(l, `no valid result after ${rounds} round${rounds === 1 ? '' : 's'}: ${r.problems.join('; ')}`);
+}
+// Not a failed task: the worker couldn't hand back a result (it crashed, was stopped, or never wrote a valid one).
+function blockWorker(l, reason) {
+  const o = orchOf(l);
+  setLaunch(l.id, { result: JSON.stringify({ verdict: 'blocked', summary: reason, blocked: reason, checks: [], by: 'harness' }), result_status: 'blocked', result_raw: null });
+  if (o) {
+    notify(o, l, `Worker ${l.item} is blocked: ${clip(reason, 200)}. Record what you make of it with hc verdict ${l.item} accept|reject.`);
+    startQueued(o.id);
+  }
+  if (l.status === 'running') kill(l);
+}
+// The orchestrator's decision on a worker's result. A reject goes back to a running worker, up to REVIEW_ROUNDS times.
+function verdict(by, w, { decision, note } = {}) {
+  if (!['accept', 'reject'].includes(decision)) throw new Error('decision must be accept or reject');
+  if (!orchOf(w)) throw new Error(`${w.item} is not an orchestrator's worker`);
+  if (by && by.id !== w.parent) throw new Error(`refused: ${w.item} is not your worker`);
+  if (!w.result_status) throw new Error(`${w.item} has no result yet`);
+  note = note ? clip(note, 1000) : null;
+  const rounds = w.review_rounds || 0;
+  if (decision === 'reject' && w.result_status === 'ok' && w.status === 'running' && rounds < REVIEW_ROUNDS) {
+    if (!note) throw new Error('a reject needs a reason, for the worker');
+    setLaunch(w.id, { decision, decision_note: note, review_rounds: rounds + 1, result_status: null }); // working again
+    toRunner(w.machine, { t: 'type', id: w.id, text: `${REJECTED_BY} ${note} (round ${rounds + 1} of ${REVIEW_ROUNDS}). Fix it, write .harness/result.json again, then stop.` });
+    changed();
+    return { decision, sentBack: true };
+  }
+  setLaunch(w.id, { decision, decision_note: note });
+  if (w.status === 'running') kill(w); // done with: frees its terminal
+  changed();
+  return { decision, sentBack: false };
+}
+const children = l => db.prepare('SELECT * FROM launches WHERE parent = ? ORDER BY created, rowid').all(l.id).map(c => ({
+  id: c.id, item: c.item, repo: c.repo, status: c.status, cwd: c.cwd, branch: c.branch, verdict: c.result ? JSON.parse(c.result).verdict : null,
+  result: c.result_status, decision: c.decision, rounds: c.result_rounds || 0, review: c.review_rounds || 0 }));
+const workerResult = l => ({ item: l.item, status: l.result_status, result: l.result ? JSON.parse(l.result) : null,
+  rounds: l.result_rounds || 0, decision: l.decision, note: l.decision_note, review: l.review_rounds || 0 });
+function orchStats(id) {
+  const kids = db.prepare(`SELECT * FROM launches WHERE parent = ? AND COALESCE(mode, '') != 'command'`).all(id);
+  const sum = k => kids.reduce((n, x) => n + (x[k] || 0), 0);
+  return { workers: kids.length, accepted: kids.filter(k => k.decision === 'accept').length, rejected: kids.filter(k => k.decision === 'reject').length,
+    blocked: kids.filter(k => k.result && JSON.parse(k.result).verdict === 'blocked').length, shape_rounds: sum('result_rounds'), review_rounds: sum('review_rounds') };
 }
 
 function launchCommand({ machine, command, cwd, label }, parent = null) {
@@ -549,6 +723,12 @@ function resumeLaunch(l, why) {
   changed();
 }
 function kill(l) {
+  if (l?.status === 'queued') { // never started: nothing to kill
+    setLaunch(l.id, { status: 'stopped', queued_msg: null });
+    if (orchOf(l) && !l.result_status) blockWorker(getLaunch.get(l.id), 'stopped before it started');
+    changed();
+    return true;
+  }
   if (!l || l.status !== 'running' || !toRunner(l.machine, { t: 'kill', id: l.id })) return false;
   stopping.add(l.id);
   return true;
@@ -668,9 +848,14 @@ function finish(id, code, error) {
   for (const q of db.prepare(`SELECT id FROM queue WHERE launch_id = ? AND status = 'pending' AND kind IN ('prompt', 'reply', 'grant', 'contract')`).all(id))
     decide(q.id, 'expired', 'launch ended');
   const done = getLaunch.get(id);
+  if (orchOf(done) && !done.result_status && status !== 'paused')
+    blockWorker(done, `the worker ${status === 'failed' ? `failed (${error || `exit code ${code}`})` : status === 'stopped' ? 'was stopped' : 'exited'} before a valid result`);
+  if (done.parent) startQueued(done.parent);
+  if (isOrch(done) && status !== 'paused')
+    for (const q of db.prepare(`SELECT id FROM launches WHERE parent = ? AND status = 'queued'`).all(id)) setLaunch(q.id, { status: 'stopped', queued_msg: null });
   changed();
   if (done.mode === 'command') return; // a script waits on it with hc wait; no score, no ping
-  tg.exited(done);
+  if (!orchOf(done)) tg.exited(done); // a worker's end is its orchestrator's news, not mine
   scoreLaunch(id).catch(err => console.warn(`[hub] score ${id}: ${err.message}`));
 }
 
@@ -687,7 +872,8 @@ function scoreDetail(id) {
   const cheats = JSON.parse(l.cheat_log || '[]').map(c => ({ ...c, ...(c.q && { status: getItem.get(c.q)?.status, note: getItem.get(c.q)?.note }) }));
   const s = l.session_id && getSession.get(l.session_id);
   return { score, obligations: proof?.obligations || [], proofOutput: proof?.obligations?.length ? null : proof?.output || null, cheats,
-    feedback: JSON.parse(l.proof_log || '[]'), machine: l.machine, transcript: s?.transcript || null };
+    feedback: JSON.parse(l.proof_log || '[]'), machine: l.machine, transcript: s?.transcript || null,
+    worker: orchOf(l) || l.result_status ? workerResult(l) : null, orch: isOrch(l) ? orchStats(id) : null };
 }
 async function scoreLaunch(id) {
   const l = getLaunch.get(id);
@@ -698,6 +884,7 @@ async function scoreLaunch(id) {
     p ? p.proved + p.failed + p.timeout : null, p?.unsound ?? null, l.cheats || 0, l.feedback_total || 0,
     Math.round((l.updated - l.created) / 600) / 100, formal === 'pass' && JUDGE_ON ? 'pending' : 'skipped',
     db.prepare('SELECT COUNT(*) AS n FROM launches WHERE parent = ?').get(id).n);
+  if (isOrch(l)) setScore(id, { orch: JSON.stringify(orchStats(id)) });
   changed();
   const s = l.session_id && getSession.get(l.session_id);
   if (s?.transcript) {
@@ -1017,7 +1204,7 @@ const AGENT_DENY = /^\/(heartbeat|events|api\/queue|api\/update|api\/mirror\/|ap
 const authed = req => !TOKEN || req.headers.authorization === `Bearer ${TOKEN}`
   || new URL(req.url, 'http://x').searchParams.get('token') === TOKEN || !!agentOf(req);
 // Texts the harness types into agents itself; another agent may not forge them.
-const RESERVED = /^\s*(Proof failed:|Contract not approved)/;
+const RESERVED = /^\s*(Proof failed:|Contract not approved|Result rejected)/;
 function logSend(from, to, text) {
   const entry = JSON.stringify({ at: Date.now(), from: from.id, fromItem: from.item, to: to.id, toItem: to.item, text: clip(text, 300) });
   for (const id of new Set([from.id, to.id]))
@@ -1071,6 +1258,8 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { id });
     }
     if (req.method === 'POST' && url === '/api/launch') return json(res, 200, launch(await body(req), null, agent));
+    if (req.method === 'POST' && url === '/api/plan') return agent ? json(res, 200, submitPlan(agent, await body(req)))
+      : json(res, 403, { error: 'a plan comes from an orchestrator, with its own token' });
     if (url.startsWith('/api/mirror/') && await mirrorHttp(req, res, url) !== false) return;
     if (req.method === 'GET' && url === '/api/scores') { // newest first; ?launch=<id> for one
       const one = new URL(req.url, 'http://x').searchParams.get('launch');
@@ -1086,7 +1275,7 @@ const server = http.createServer(async (req, res) => {
       req.on('close', () => eventClients.delete(res));
       return;
     }
-    const lw = url.match(/^\/api\/launch\/([\w-]+)\/(wait|buffer|send|result)$/);
+    const lw = url.match(/^\/api\/launch\/([\w-]+)\/(wait|buffer|send|result|children|verdict)$/);
     if (lw) {
       const l = getLaunch.get(lw[1]);
       if (!l) return json(res, 404, { error: 'unknown launch' });
@@ -1096,7 +1285,10 @@ const server = http.createServer(async (req, res) => {
         const w = q.get('idle') && idle(l) ? l : await waitLaunch(l.id, s * 1000);
         return json(res, 200, { ...w, idle: idle(w) });
       }
-      if (lw[2] === 'result' && req.method === 'GET') return json(res, 200, recent(l)); // hc result: Claude's last message
+      if (lw[2] === 'result' && req.method === 'GET') // hc result: Claude's last message; --json: a worker's result file (M17)
+        return json(res, 200, new URL(req.url, 'http://x').searchParams.get('json') ? workerResult(l) : recent(l));
+      if (lw[2] === 'children' && req.method === 'GET') return json(res, 200, children(l));
+      if (lw[2] === 'verdict' && req.method === 'POST') return json(res, 200, verdict(agent, l, await body(req)));
       if (lw[2] === 'buffer' && req.method === 'GET') { res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' }); return res.end(buffers.get(l.id) || ''); }
       if (lw[2] === 'send' && req.method === 'POST') { // hc send / hc key: what a script types
         const b = await body(req);
