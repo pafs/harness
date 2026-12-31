@@ -145,7 +145,15 @@ function listRepos() {
 }
 
 // Fresh branch from the latest origin base, or reuse the task's existing worktree.
-async function worktree(repoDir, item) {
+// One at a time per repo: git locks the repo's config while it adds a worktree, so two launches
+// started together (an orchestrator's workers, M17) would fail on "could not lock config file".
+const repoLocks = new Map();
+function worktree(repoDir, item) {
+  const next = (repoLocks.get(repoDir) || Promise.resolve()).then(() => addWorktree(repoDir, item));
+  repoLocks.set(repoDir, next.catch(() => {}));
+  return next;
+}
+async function addWorktree(repoDir, item) {
   const wt = path.join(repoDir, '..', '.harness-wt', `${path.basename(repoDir)}-${item}`);
   const branch = `harness/${item}`;
   if (fs.existsSync(wt)) return { cwd: wt, branch };
@@ -244,6 +252,13 @@ function progStatus(report) {
 }
 
 const api = { reportLanes() {}, verify() { return false; } }; // filled in by start()
+// A launch's .harness/result.json (M17), read at each Stop for the hub's check: its text, null when there
+// is none, undefined for a launch this runner doesn't know. Past 64 KB it's cut, and the hub refuses it.
+function result(id) {
+  const w = work.get(id);
+  if (!w) return undefined;
+  try { return fs.readFileSync(path.join(w.cwd, '.harness', 'result.json'), 'utf8').slice(0, 65537); } catch { return null; }
+}
 
 // hub: a function, since a takeover (M13) moves the runner to this machine's own hub.
 function start({ hub, token, machine }) {
@@ -293,6 +308,7 @@ function start({ hub, token, machine }) {
       const p = spawnPty(id, CLAUDE, args, { name: 'xterm-256color', cols, rows, cwd, env }, { kind: 'launch', cwd, item });
       ptys.set(id, p);
       work.set(id, { cwd, item, last: null });
+      if (repo) excludeHarness(work.get(id)).catch(() => {}); // .harness/result.json (M17) is never committed either
       let early = '', trusted = false;
       p.onData(data => {
         out(id, data);
@@ -418,15 +434,17 @@ function start({ hub, token, machine }) {
 
   // .harness/proof.md in the worktree: what the agent reads after a failed proof (the hub types
   // only one line). Git ignores .harness/ through the repo's info/exclude, so it's never committed.
+  async function excludeHarness(w) {
+    if (w.excluded) return;
+    const exclude = path.resolve(w.cwd, await git(w.cwd, 'rev-parse', '--git-path', 'info/exclude'));
+    const has = fs.existsSync(exclude) && fs.readFileSync(exclude, 'utf8').split(/\r?\n/).includes('.harness/');
+    if (!has) { fs.mkdirSync(path.dirname(exclude), { recursive: true }); fs.appendFileSync(exclude, '\n.harness/\n'); }
+    w.excluded = true;
+  }
   async function writeReport(w) {
     const dir = path.join(w.cwd, '.harness'), file = path.join(dir, 'proof.md'), p = w.proof;
     if (!p || p.status === 'passed') return fs.rmSync(file, { force: true });
-    if (!w.excluded) {
-      const exclude = path.resolve(w.cwd, await git(w.cwd, 'rev-parse', '--git-path', 'info/exclude'));
-      const has = fs.existsSync(exclude) && fs.readFileSync(exclude, 'utf8').split(/\r?\n/).includes('.harness/');
-      if (!has) { fs.mkdirSync(path.dirname(exclude), { recursive: true }); fs.appendFileSync(exclude, '\n.harness/\n'); }
-      w.excluded = true;
-    }
+    await excludeHarness(w);
     const src = (f, n) => { try { return fs.readFileSync(path.join(w.cwd, f), 'utf8').split(/\r?\n/)[n - 1]?.trim(); } catch { return null; } };
     const open = p.failed + p.timeout, by = (p.verifiers || []).join(', ');
     const lines = [p.status === 'error' ? `# The proof checker could not run (${by})`
@@ -509,4 +527,4 @@ const here = opts => api.here(opts);
 const prove = id => api.verify(id);
 const reconnect = () => api.reconnect?.();
 
-module.exports = { start, resolveRepo, refreshLanes, listRepos, worktree, here, prove, reconnect, progStatus };
+module.exports = { start, resolveRepo, refreshLanes, listRepos, worktree, here, prove, reconnect, progStatus, result };
