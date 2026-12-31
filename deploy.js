@@ -18,7 +18,8 @@ const files = {};
 for (const f of top) files[f] = fs.readFileSync(path.join(__dirname, f)).toString('base64');
 for (const dir of ['ui', 'app']) for (const f of fs.readdirSync(path.join(__dirname, dir)))
   files[`${dir}/${f}`] = fs.readFileSync(path.join(__dirname, dir, f)).toString('base64');
-for (const f of ['skills/harness-hc/SKILL.md', ...fs.readdirSync(path.join(__dirname, 'examples')).map(f => `examples/${f}`)])
+const skills = fs.readdirSync(path.join(__dirname, 'skills')).map(d => `skills/${d}/SKILL.md`).filter(f => fs.existsSync(path.join(__dirname, f)));
+for (const f of [...skills, ...fs.readdirSync(path.join(__dirname, 'examples')).map(f => `examples/${f}`)])
   files[f] = fs.readFileSync(path.join(__dirname, f)).toString('base64');
 
 const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
