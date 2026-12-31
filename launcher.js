@@ -23,9 +23,10 @@ const CLAUDE = process.env.HARNESS_CLAUDE
 // ("1. Yes" first, Esc to refuse); if a Claude Code update changes it, change these.
 const KEYS = { allow: '1', deny: '\x1b' };
 // Each worktree is a new folder, so Claude asks whether to trust it ("No, exit" is selected first).
-// I chose the repo when launching, so the launcher answers: Down to "Yes, I trust this folder", Enter.
+// I chose the repo when launching, so the launcher answers: Down to "Yes, I trust this folder"
+// ("Yes, I trust this repository" in newer Claude Code), Enter.
 // If that layout changes, the worst case is "No, exit": the launch fails visibly.
-const TRUST_RE = /trust\s*this\s*folder/i, TRUST_KEYS = ['\x1b[B', '\r'];
+const TRUST_RE = /trust\s*this\s*(folder|repository)/i, TRUST_KEYS = ['\x1b[B', '\r'];
 // Session markers a parent Claude Code would leak into launched agents (they disable transcripts).
 const STRIP_ENV = ['CLAUDECODE', 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_SSE_PORT'];
 
